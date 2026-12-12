@@ -188,20 +188,20 @@ class TestLoaderAndHeldoutPaths(unittest.TestCase):
 
 
 @unittest.skipUnless(DEPS, f"deps unavailable: {IMPORT_ERR}")
-class TestScalarOnlyToolsRefuseOnehot(unittest.TestCase):
-    def test_rollout_refuses(self):
+class TestToolsRefuseAnUnknownCoding(unittest.TestCase):
+    def test_rollout_refuses_an_unknown_coding(self):
         from post_training_analysis import generative_analysis as ga
 
-        run = types.SimpleNamespace(run_config={"data": {"choice_coding": "onehot"}})
+        run = types.SimpleNamespace(run_config={"data": {"choice_coding": "ordinal"}})
         with mock.patch.object(ga, "_coerce_resolved_run", return_value=run), \
                 mock.patch.object(ga, "_validate_multisubject_analysis_split"):
             with self.assertRaisesRegex(NotImplementedError, "choice_coding"):
                 ga.simulate_model_sessions(run, animal_sessions=None)
 
-    def test_counterfactual_refuses(self):
+    def test_counterfactual_refuses_an_unknown_coding(self):
         from post_training_analysis import gru_counterfactual as gc
 
-        bundle = types.SimpleNamespace(metadata={"choice_coding": "onehot"})
+        bundle = types.SimpleNamespace(metadata={"choice_coding": "ordinal"})
         with mock.patch.object(gc.lc, "_resolve_likelihood_run"), \
                 mock.patch.object(gc.lc, "_load_training_bundle_for_run",
                                   return_value=(None, bundle)), \

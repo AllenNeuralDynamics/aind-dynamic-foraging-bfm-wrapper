@@ -37,6 +37,18 @@ _ROLLOUT_MODE_CURRICULUM_MATCHED = "curriculum_matched"
 # (ignore_policy="include") models. Matches the data loader's animal_response
 # encoding (0=left, 1=right, 2=ignore) and gru_trainer's _IGNORE_CLASS_INDEX.
 _IGNORE_ACTION = 2
+_ROLLOUT_CHOICE_CODINGS = ("scalar", "onehot")
+
+
+def _rollout_observation(choice: int, reward: float, choice_coding: str) -> list[float]:
+    """The previous-trial observation a rollout feeds back, coded as in training.
+
+    ``data.choice_coding`` "scalar": [choice, reward]. "onehot": [left, right, ignore, reward]
+    (data_loaders.mice.apply_choice_coding). Before the first trial every channel is -1.
+    """
+    if choice_coding == "onehot":
+        return [float(choice == 0), float(choice == 1), float(choice == _IGNORE_ACTION), float(reward)]
+    return [float(choice), float(reward)]
 _DEFAULT_WINDOW_SIZE = 10
 _DEFAULT_HISTORY_MAX_TRIALS_BACK = 3
 _DEFAULT_HISTORY_AGGREGATE_MIN_TRIALS = 10
@@ -525,7 +537,7 @@ def load_animal_session_history(
     return session_history
 
 
-def _run_batched_rollout(runner, lanes, *, n_actions: int):
+def _run_batched_rollout(runner, lanes, *, n_actions: int, choice_coding: str = "scalar"):
     """Roll out every lane in ``lanes`` in lockstep, batching the model step
     across lanes.
 
@@ -545,6 +557,7 @@ def _run_batched_rollout(runner, lanes, *, n_actions: int):
     if n_lanes == 0:
         return [], []
     max_trials = max(int(lane["n_trials"]) for lane in lanes)
+    obs_width = len(_rollout_observation(0, 0.0, choice_coding))
 
     tasks: list[Any] = []
     rngs: list[Any] = []
@@ -559,22 +572,22 @@ def _run_batched_rollout(runner, lanes, *, n_actions: int):
             task.reset()
         tasks.append(task)
         rngs.append(np.random.default_rng(int(lane["seed"])))
-        # encode_inputs returns [*static_prefix, prev_choice, prev_reward]; the
-        # prefix (subject/session indices) is constant across trials, so build
-        # it once and only mutate the trailing [prev_choice, prev_reward].
+        # encode_inputs returns [*static_prefix, *observation]; the prefix
+        # (subject/session indices) is constant across trials, so build it once
+        # and only mutate the trailing observation (_rollout_observation).
         if hasattr(runner, "encode_inputs"):
             encoded = runner.encode_inputs(
                 lane["subject_id"],
                 lane["model_ses_idx"],
-                [0.0, 0.0],
+                [0.0] * obs_width,
                 source_session_id=lane["source_ses_idx"],
             )
         else:
-            encoded = [0.0, 0.0]
-        prefixes.append([float(value) for value in encoded[:-2]])
+            encoded = [0.0] * obs_width
+        prefixes.append([float(value) for value in encoded[:-obs_width]])
 
     prefix_width = len(prefixes[0])
-    inputs_np = np.full((n_lanes, prefix_width + 2), -1.0, dtype=np.float32)
+    inputs_np = np.full((n_lanes, prefix_width + obs_width), -1.0, dtype=np.float32)
     for lane_index in range(n_lanes):
         if prefix_width:
             inputs_np[lane_index, :prefix_width] = prefixes[lane_index]
@@ -588,8 +601,8 @@ def _run_batched_rollout(runner, lanes, *, n_actions: int):
     # convention (0=left, 1=right, 2=ignore/no-response). An ignore is a
     # NON-ACTION: the mouse made no port choice, so we do NOT step the foraging
     # task (no poke registered, block/bait state does not advance), earn no
-    # reward, and feed (prev_choice=2, prev_reward=0) back to the model — exactly
-    # how a real ignore trial appears in the training inputs. For 2-way models
+    # reward, and feed the ignore back to the model with reward 0, coded as in
+    # training (scalar (2, 0) or one-hot (0, 0, 1, 0)). For 2-way models
     # (n_actions==2) this branch never fires and behaviour is unchanged.
     for trial_index in range(max_trials):
         logits_batch, state = runner.step_batch(inputs_np, state)
@@ -604,8 +617,9 @@ def _run_batched_rollout(runner, lanes, *, n_actions: int):
                 reward = _step_task_reward(tasks[lane_index], choice)
             choice_histories[lane_index].append(float(choice))
             reward_histories[lane_index].append(float(reward))
-            inputs_np[lane_index, -2] = float(choice)
-            inputs_np[lane_index, -1] = float(reward)
+            inputs_np[lane_index, -obs_width:] = _rollout_observation(
+                choice, reward, choice_coding
+            )
 
     return choice_histories, reward_histories
 
@@ -630,11 +644,10 @@ def simulate_model_sessions(
     run = _coerce_resolved_run(resolved_run)
     _validate_multisubject_analysis_split(run)
     choice_coding = (run.run_config.get("data") or {}).get("choice_coding") or "scalar"
-    if choice_coding != "scalar":
-        # The rollout writes each sampled choice back as ONE scalar input column.
+    if choice_coding not in _ROLLOUT_CHOICE_CODINGS:
         raise NotImplementedError(
-            f"Post-training simulation supports data.choice_coding='scalar' only; this run "
-            f"uses {choice_coding!r}. See aind-dynamic-foraging-bfm-wrapper#135."
+            f"Post-training simulation supports data.choice_coding in {_ROLLOUT_CHOICE_CODINGS}; "
+            f"this run uses {choice_coding!r}."
         )
     if run.ignore_policy not in ("exclude", "include"):
         raise NotImplementedError(
@@ -743,7 +756,7 @@ def simulate_model_sessions(
             max_trials,
         )
         choice_histories, reward_histories = _run_batched_rollout(
-            runner, chunk, n_actions=runner.n_actions
+            runner, chunk, n_actions=runner.n_actions, choice_coding=choice_coding
         )
         for lane_index, lane in enumerate(chunk):
             if int(n_rollouts_per_session) == 1:

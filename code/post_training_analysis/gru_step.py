@@ -77,29 +77,35 @@ class GruStep:
         _, states = jax.lax.scan(body, h0, (obs_seq, c_seq))
         return states
 
-    def run_ablated(self, obs_seq, c_seq, basis, mean, *, memory_only: bool = False, h0=None):
+    def run_ablated(self, obs_seq, c_seq, basis, mean, *, memory_only: bool = False, h0=None,
+                    choice_coding: str = "scalar"):
         """Scan with the state's component in span(basis) replaced by the mean's at every step.
 
-        basis: [H, k] orthonormal columns; mean: [H], or [5, H] for conditional replacement —
-        rows 0–3 the mean state after each input (index 2·choice + reward of the input just
-        received), row 4 for a session's first step (no previous trial). Per-input means assume a
-        2-action input (choice ∈ {0, 1}): a 3-action "ignore" input (choice 2) would index rows 4/5
-        and must use a global mean or its own indexing. They also assume scalar choice coding:
-        with ``data.choice_coding='onehot'`` obs[..., 0] and obs[..., 1] are the left and right
-        flags, so the index is wrong without an error; use a global mean (wrapper#135). Returns
-        logit_diff [T, B]. With
+        basis: [H, k] orthonormal columns; mean: [H], or [5, H] / [6, H] for conditional
+        replacement — rows 0–3 the mean state after each engaged input (index 2·choice + reward
+        of the input just received), row 4 for a session's first step (no previous trial), row 5
+        after an ignore (3-action runs; a [5, H] mean raises if ``obs_seq`` holds an ignore).
+        ``choice_coding`` is the run's ``data.choice_coding``: "scalar" reads the choice from
+        obs[..., 0] and the reward from obs[..., 1]; "onehot" decodes the left/right/ignore flags
+        obs[..., 0:3] and reads the reward from obs[..., 3]. Returns logit_diff [T, B]. With
         ``memory_only`` the logit of each step is read from the intact state and only the state
         carried to the next step is ablated (does the subspace carry information forward?);
         otherwise the ablated state is both read out and carried (is the subspace needed at all?).
         """
         h0 = jnp.zeros(obs_seq.shape[1:-1] + (self.hidden_size,)) if h0 is None else h0
         basis, mean = jnp.asarray(basis), jnp.asarray(mean)
+        if mean.ndim > 1 and mean.shape[0] < 6:
+            choice, _ = _decode_observation(jnp.asarray(obs_seq), choice_coding)
+            if bool(jnp.any(choice == 2)):
+                raise ValueError("obs_seq holds an ignore input; pass a [6, H] mean (row 5 = after an ignore).")
 
         def ablate(h, obs):
             if mean.ndim == 1:
                 m = mean
             else:
-                index = jnp.where(obs[..., 0] < 0, 4, (2 * obs[..., 0] + obs[..., 1]).astype(jnp.int32))
+                choice, reward = _decode_observation(obs, choice_coding)
+                index = jnp.where(obs[..., 0] < 0, 4,
+                                  jnp.where(choice == 2, 5, 2 * choice + reward)).astype(jnp.int32)
                 m = mean[index]
             return h - ((h - m)[..., None, :] @ basis)[..., 0, :] @ basis.T
 
@@ -111,6 +117,17 @@ class GruStep:
 
         _, logits = jax.lax.scan(body, h0, (obs_seq, c_seq))
         return logits
+
+
+
+def _decode_observation(obs, choice_coding: str):
+    """(choice, reward) of observation rows in either ``data.choice_coding``; first-step rows
+    (every channel -1) decode to choice 0 and are caught by the caller's ``obs[..., 0] < 0``."""
+    if choice_coding == "onehot":
+        return jnp.argmax(obs[..., 0:3], axis=-1), obs[..., 3]
+    if choice_coding != "scalar":
+        raise ValueError(f"unknown choice_coding {choice_coding!r}")
+    return obs[..., 0], obs[..., 1]
 
 
 def subject_context(make_network: Any, params: Any, subject_idx: np.ndarray, session_idx: np.ndarray) -> np.ndarray:

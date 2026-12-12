@@ -12,20 +12,27 @@ import jax  # noqa: E402
 import numpy as np  # noqa: E402
 
 from models.gru_network import make_gru_network  # noqa: E402
-from post_training_analysis.gru_step import GruStep, find_fixed_points, split_inputs, subject_context  # noqa: E402
+import jax.numpy as jnp  # noqa: E402
+from post_training_analysis.gru_step import (  # noqa: E402
+    GruStep, _decode_observation, find_fixed_points, split_inputs, subject_context)
 
 N_SUBJECTS, T, B, H, E = 3, 12, 5, 8, 4
 
 
-def _network_and_params():
+def _network_and_params(choice_coding: str = "scalar"):
     make_network = make_gru_network(
-        hidden_size=H, output_size=2, multisubject=True, max_n_subjects=N_SUBJECTS, subject_embedding_size=E,
+        hidden_size=H, output_size=3 if choice_coding == "onehot" else 2, multisubject=True, max_n_subjects=N_SUBJECTS, subject_embedding_size=E,
         subject_embedding_init="small_random", session_encoding_type="scalar",
         session_max_index_by_subject_index=(9, 9, 9))
     rng = np.random.default_rng(0)
     subjects = rng.integers(0, N_SUBJECTS, size=(1, B)).repeat(T, axis=0)
     sessions = rng.integers(0, 10, size=(1, B)).repeat(T, axis=0)
-    obs = rng.integers(0, 2, size=(T, B, 2)).astype(np.float32)
+    if choice_coding == "onehot":  # 3-way run: left/right/ignore flags + reward
+        choice = rng.integers(0, 3, size=(T, B))
+        reward = np.where(choice == 2, 0, rng.integers(0, 2, size=(T, B)))
+        obs = np.concatenate([(choice[..., None] == np.arange(3)), reward[..., None]], axis=-1).astype(np.float32)
+    else:
+        obs = rng.integers(0, 2, size=(T, B, 2)).astype(np.float32)
     obs[0] = -1.0
     xs = np.concatenate([subjects[..., None], sessions[..., None], obs], axis=-1).astype(np.float32)
 
@@ -92,6 +99,28 @@ class TestGruStep(unittest.TestCase):
         index = np.where(obs[..., 0] < 0, 4, (2 * obs[..., 0] + obs[..., 1]).astype(int))
         expected = np.asarray(step.logit_diff(means[index]))
         np.testing.assert_allclose(ablated, expected, atol=1e-5)
+
+    def test_run_ablated_onehot_conditional_mean_decodes_the_flags(self) -> None:
+        make_network, params, xs, _, _ = _network_and_params("onehot")
+        subject, session, obs = split_inputs(xs, session_conditioning=True)
+        c = subject_context(make_network, params, subject.reshape(-1), session.reshape(-1)).reshape(T, B, E)
+        step = GruStep.from_params(params)
+        means = np.stack([np.full(H, v, np.float32) for v in (0.1, -0.2, 0.3, -0.4, 0.0, 0.5)])
+        ablated = np.asarray(step.run_ablated(obs, c, np.eye(H, dtype=np.float32), means, choice_coding="onehot"))
+        choice, reward = obs[..., :3].argmax(-1), obs[..., 3].astype(int)
+        index = np.where(obs[..., 0] < 0, 4, np.where(choice == 2, 5, 2 * choice + reward))
+        self.assertTrue((index == 5).any() and (index < 4).any())
+        np.testing.assert_allclose(ablated, np.asarray(step.logit_diff(means[index])), atol=1e-5)
+        with self.assertRaisesRegex(ValueError, "ignore"):
+            step.run_ablated(obs, c, np.eye(H, dtype=np.float32), means[:5], choice_coding="onehot")
+
+    def test_decode_observation_reads_both_codings(self) -> None:
+        scalar = np.array([[1.0, 0.0], [2.0, 0.0]], np.float32)
+        onehot = np.array([[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], np.float32)
+        for obs, coding in ((scalar, "scalar"), (onehot, "onehot")):
+            choice, reward = _decode_observation(jnp.asarray(obs), coding)
+            np.testing.assert_array_equal(np.asarray(choice), [1, 2])
+            np.testing.assert_array_equal(np.asarray(reward), [0.0, 0.0])
 
     def test_find_fixed_points_returns_true_fixed_points(self) -> None:
         jax.config.update("jax_enable_x64", True)
