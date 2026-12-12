@@ -7,7 +7,8 @@ identical ``DatasetBundle`` and is scored on the identical trials and split (stu
 Protocol (Ashwood et al.'s global-then-individual recipe, aligned with the GRU's split):
 
 1. **Global fit** on the training cohort's *train* sessions only -- what the GRU trains on.
-   K = 1 is fitted first (convex); K > 1 starts from its weights plus noise, with restarts.
+   K = 1 is fitted first (convex); K > 1 starts from its weights plus noise, with restarts,
+   or, with ``init_fit``, from a smaller fit's states split into copies (``_split_states``).
 2. **Zero-shot**: held-out subjects' eval sessions scored with the global parameters ->
    ``heldout/zero_shot/*``: the same trials as the matched score, so the pair shows what the
    per-subject refit buys. Deliberately *not* ``heldout/test_likelihood``: the GRU fills that
@@ -77,6 +78,42 @@ def _train_data_sha256(records: List[Dict[str, Any]]) -> str:
         h.update(np.asarray(r["choices"], np.int8).tobytes())
         h.update(np.asarray(r["rewards"], np.int8).tobytes())
     return h.hexdigest()
+
+
+def _split_states(arrays: Mapping[str, Any], num_states: int) -> Dict[str, np.ndarray]:
+    """A ``num_states``-state start from a K0-state fit: each state split into equal copies.
+
+    The copies of a state share its emission weights, and its initial probability and every
+    transition probability into it are divided equally among them, so each row still sums to
+    1. Summed over copies, the chain is the K0 chain, so the start predicts exactly as the
+    K0 fit. State k of the result is a copy of state k // (num_states / K0).
+
+    Parameters
+    ----------
+    arrays : mapping
+        ``initial_probs`` (K0,), ``transition_matrix`` (K0, K0) and the emission weights, each
+        with the state first (the arrays ``GLMHMM.initialize`` takes).
+    num_states : int
+        K, a larger multiple of K0.
+
+    Returns
+    -------
+    dict
+        The same keys, for K states.
+    """
+    k0 = len(arrays["initial_probs"])
+    if num_states <= k0 or num_states % k0:
+        raise ValueError(f"init_fit has {k0} states; num_states must be a larger multiple of "
+                         f"it, got {num_states}")
+    copies = num_states // k0
+    A = np.asarray(arrays["transition_matrix"], np.float64)
+    out = {"initial_probs": np.repeat(np.asarray(arrays["initial_probs"], np.float64), copies)
+           / copies,
+           "transition_matrix": np.repeat(np.repeat(A, copies, axis=0), copies, axis=1) / copies}
+    for name, value in arrays.items():
+        if name not in out:
+            out[name] = np.repeat(np.asarray(value, np.float64), copies, axis=0)
+    return out
 
 
 def _sessions(raw_df: pd.DataFrame, session_ids: List[Any]) -> List[Dict[str, Any]]:
@@ -230,6 +267,7 @@ class GLMHMMTrainer(ModelTrainer):
         subject_prior_center: str = "zero",
         transition_strength_subject: Optional[float] = None,
         global_fit_dir: Optional[str] = None,
+        init_fit: Optional[str] = None,
         select_on_train_subjects: bool = True,
         save_posteriors: bool = True,
         architecture: Mapping[str, Any] | Any = {},
@@ -288,6 +326,19 @@ class GLMHMMTrainer(ModelTrainer):
             Load the global fit from ``<dir>/<emission>_K<num_states>_L<n_lags>.json`` (a copy of
             an earlier run's ``fit.json``) instead of fitting it; its sha256 is recorded. For
             rescoring the per-subject protocol without repeating the global fit.
+        init_fit : str, optional
+            Start the global fit from an earlier run's ``fit.json`` with K0 states, K a larger
+            multiple of K0, instead of from the K = 1 weights: each K0 state is split into
+            K / K0 equal copies (``_split_states``), which has exactly the K0 fit's data
+            likelihood, and every restart adds ``init_noise`` to those weights. One more start,
+            the noiseless split, is fitted first and is entry 0 of
+            ``glmhmm/global/restart_log_joints``. EM never lowers the log joint, so the kept
+            fit's K-state log joint is at least the split's own,
+            ``glmhmm/global/init_fit_start_log_joint``. That is a floor on the K-state objective,
+            not on the data likelihood: the K-state weight prior counts each copy's weights,
+            so log joints are not comparable across K. The file must match this run's
+            emission, lags, design and global prior, and its training sessions; its path,
+            sha256 and K0 are recorded. Not with ``global_fit_dir``.
         select_on_train_subjects : bool
             Also run the per-subject protocol on the training cohort (the K-selection score).
         save_posteriors : bool
@@ -344,6 +395,9 @@ class GLMHMMTrainer(ModelTrainer):
         self.transition_strength_subject = (None if transition_strength_subject is None
                                             else float(transition_strength_subject))
         self.global_fit_dir = None if global_fit_dir is None else Path(global_fit_dir)
+        if init_fit is not None and global_fit_dir is not None:
+            raise ValueError("init_fit starts a global fit, global_fit_dir loads one: set one")
+        self.init_fit = None if init_fit is None else str(init_fit)
         self.select_on_train_subjects = bool(select_on_train_subjects)
         self.save_posteriors = bool(save_posteriors)
         self.output_dir = Path(output_dir)
@@ -360,7 +414,11 @@ class GLMHMMTrainer(ModelTrainer):
         )
 
     def _fit_global(self, records, key):
-        """K = 1 first, then K > 1 from its weights plus noise, keeping the best start."""
+        """K = 1 first, then K > 1 from its weights plus noise, keeping the best start.
+
+        With ``init_fit``, K > 1 starts from the saved fit's states split into copies instead,
+        plus a noiseless start; the last element returned then records the saved file.
+        """
         from aind_dynamic_foraging_models.glm_hmm import (
             GLMHMM,
             Prior,
@@ -371,6 +429,8 @@ class GLMHMMTrainer(ModelTrainer):
 
         prior = Prior(self.prior_sigma_global, self.transition_alpha_global, self.stickiness)
         buckets = self._buckets(records)
+        if self.init_fit is not None:
+            return self._fit_global_from_split(records, buckets, prior, key)
         single = GLMHMM(1, self.n_lags, self.emission, self.num_newton_steps)
         # One row compression for K = 1 and every restart: it depends on the data, not on K.
         prepared = prepare_data(single, buckets)
@@ -378,7 +438,7 @@ class GLMHMMTrainer(ModelTrainer):
         base = fit_em(single, params, props, buckets, prior, self.max_em_iters, self.em_tol,
                       prepared=prepared)
         if self.num_states == 1:
-            return single, base, [base]
+            return single, base, [base], {}
         model = GLMHMM(self.num_states, self.n_lags, self.emission, self.num_newton_steps)
         start = {name: np.asarray(value)[0]
                  for name, value in base.params.emissions._asdict().items()}
@@ -387,27 +447,62 @@ class GLMHMMTrainer(ModelTrainer):
             self.max_em_iters, self.em_tol, max_workers=self.num_workers, prepared=prepared,
             **start,
         )
-        return model, best, results
+        return model, best, results, {}
 
-    def _load_global(self, train_records):
-        """The global fit from ``global_fit_dir``, its file, the file's sha256 and the data check.
-
-        The saved fit must have been made on exactly this run's training sessions, or its
-        scores would count sessions it was fitted on. Files that record
-        ``glmhmm/global/train_data_sha256`` are checked by it; older files only by their
-        training-trial count, and the check used is logged.
-        """
-        from aind_dynamic_foraging_models.glm_hmm import GLMHMM, FitResult
+    def _fit_global_from_split(self, records, buckets, prior, key):
+        """The global fit from ``init_fit``'s states split into copies (see ``__init__``)."""
+        from aind_dynamic_foraging_models.glm_hmm import (
+            GLMHMM,
+            fit_em,
+            fit_with_restarts,
+            prepare_data,
+        )
         from jax.experimental import enable_x64
 
-        path = self.global_fit_dir / f"{self.emission}_K{self.num_states}_L{self.n_lags}.json"
+        path = Path(self.init_fit)
+        _, arrays, digest, check = self._read_fit(
+            path, records, ("emission", "n_lags", "design", "num_newton_steps",
+                            "prior_sigma_global", "transition_alpha_global", "stickiness"))
+        start = _split_states(arrays, self.num_states)
+        model = GLMHMM(self.num_states, self.n_lags, self.emission, self.num_newton_steps)
+        prepared = prepare_data(model, buckets)
+        with enable_x64():   # keep the split exact: it predicts as the saved fit
+            params, props = model.initialize(**start)
+        floor = fit_em(model, params, props, buckets, prior, self.max_em_iters, self.em_tol,
+                       prepared=prepared)
+        _, results = fit_with_restarts(
+            model, buckets, key, self.num_restarts, prior, self.init_noise,
+            self.max_em_iters, self.em_tol, max_workers=self.num_workers, prepared=prepared,
+            **start,
+        )
+        results = [floor] + results
+        best = max(results, key=lambda r: r.log_joint[-1])
+        return model, best, results, {
+            "glmhmm/global/init_fit": str(path),
+            "glmhmm/global/init_fit_sha256": digest,
+            "glmhmm/global/init_fit_num_states": len(arrays["initial_probs"]),
+            "glmhmm/global/init_fit_data_check": check,
+            # The split's K-state log joint before any EM update: the kept fit is never below it.
+            "glmhmm/global/init_fit_start_log_joint": float(floor.log_joint[0]),
+        }
+
+    def _read_fit(self, path, train_records, keys):
+        """An earlier run's ``fit.json``: checked, then its parameter arrays and sha256.
+
+        ``keys`` are the settings that must equal this trainer's. The file must have been
+        fitted on exactly ``train_records``: files that record
+        ``glmhmm/global/train_data_sha256`` are checked by it; older files only by their
+        training-trial count, and the check used is returned.
+
+        Returns
+        -------
+        tuple
+            (the parsed file, its ``global`` parameters as float64 arrays keyed as
+            ``GLMHMM.initialize`` takes them, the file's sha256, the data check).
+        """
         raw = path.read_bytes()
         saved = json.loads(raw)
-        # The model, and every setting that shaped the global fit: fit.json records this
-        # trainer's config beside the loaded fit, so a mismatch would misattribute it.
-        for key in ("emission", "num_states", "n_lags", "design", "num_newton_steps",
-                    "prior_sigma_global", "transition_alpha_global", "stickiness",
-                    "num_restarts", "init_noise"):
+        for key in keys:
             if saved["config"][key] != getattr(self, key):
                 raise ValueError(f"{path}: {key} is {saved['config'][key]!r}, this fit has "
                                  f"{getattr(self, key)!r}")
@@ -426,10 +521,31 @@ class GLMHMMTrainer(ModelTrainer):
             logger.warning("GLMHMMTrainer: %s predates the training-data digest; checked only "
                            "its training-trial count (%d).", path, n_here)
         g = saved["global"]
+        arrays = {"initial_probs": np.asarray(g["initial_probs"], np.float64),
+                  "transition_matrix": np.asarray(g["transition_matrix"], np.float64),
+                  **{k: np.asarray(v, np.float64) for k, v in g["emissions"].items()}}
+        return saved, arrays, hashlib.sha256(raw).hexdigest(), check
+
+    def _load_global(self, train_records):
+        """The global fit from ``global_fit_dir``, its file, the file's sha256 and the data check.
+
+        The saved fit must have been made on exactly this run's training sessions, or its
+        scores would count sessions it was fitted on. Files that record
+        ``glmhmm/global/train_data_sha256`` are checked by it; older files only by their
+        training-trial count, and the check used is logged.
+        """
+        from aind_dynamic_foraging_models.glm_hmm import GLMHMM, FitResult
+        from jax.experimental import enable_x64
+
+        path = self.global_fit_dir / f"{self.emission}_K{self.num_states}_L{self.n_lags}.json"
+        # The model, and every setting that shaped the global fit: fit.json records this
+        # trainer's config beside the loaded fit, so a mismatch would misattribute it.
+        saved, saved_arrays, digest, check = self._read_fit(
+            path, train_records,
+            ("emission", "num_states", "n_lags", "design", "num_newton_steps",
+             "prior_sigma_global", "transition_alpha_global", "stickiness",
+             "num_restarts", "init_noise"))
         model = GLMHMM(self.num_states, self.n_lags, self.emission, self.num_newton_steps)
-        saved_arrays = {"initial_probs": np.asarray(g["initial_probs"], np.float64),
-                        "transition_matrix": np.asarray(g["transition_matrix"], np.float64),
-                        **{k: np.asarray(v, np.float64) for k, v in g["emissions"].items()}}
         with enable_x64():   # without it, jnp rounds the saved float64 parameters to float32
             params, _ = model.initialize(**saved_arrays)
         loaded = {"initial_probs": params.initial.probs,
@@ -440,7 +556,7 @@ class GLMHMMTrainer(ModelTrainer):
                 raise RuntimeError(f"{path}: {name} did not load exactly")
         fit = FitResult(params, np.asarray(saved["global_log_joint_trace"]),
                         bool(saved["summary"]["glmhmm/global/converged"]))
-        return model, fit, path, hashlib.sha256(raw).hexdigest(), check
+        return model, fit, path, digest, check
 
     def _refit_subjects(self, model, global_params, by_subject_train, by_subject_eval):
         """Per-subject MAP refits from the global fit; one-step predictive on eval sessions.
@@ -543,14 +659,14 @@ class GLMHMMTrainer(ModelTrainer):
             self.n_lags,
         )
         key = jax.random.PRNGKey(int(self.seed or 0))
-        loaded = None
+        loaded, seeded = None, {}
         if self.global_fit_dir is not None:
             model, global_fit, path, digest, check = self._load_global(train_records)
             restarts, loaded = [global_fit], {"glmhmm/global/loaded_from": str(path),
                                               "glmhmm/global/loaded_sha256": digest,
                                               "glmhmm/global/loaded_data_check": check}
         else:
-            model, global_fit, restarts = self._fit_global(train_records, key)
+            model, global_fit, restarts, seeded = self._fit_global(train_records, key)
         _release_compiled("the global fit")
         global_seconds = time.time() - started
         logger.info("GLMHMMTrainer: global fit in %.0fs, log joint %.2f (%s)",
@@ -572,6 +688,7 @@ class GLMHMMTrainer(ModelTrainer):
             "glmhmm/subject_prior_center": self.subject_prior_center,
             "glmhmm/transition_strength_subject": self.transition_strength_subject,
             **(loaded or {}),
+            **seeded,
             # Only a fresh fit, or a loaded one whose digest matched, vouches for its training
             # sessions; a count-checked legacy file passes on no digest it never had.
             **({"glmhmm/global/train_data_sha256": _train_data_sha256(train_records)}
@@ -702,7 +819,7 @@ class GLMHMMTrainer(ModelTrainer):
                 "transition_alpha_global", "prior_sigma_subject", "transition_alpha_subject",
                 "stickiness", "num_restarts", "init_noise", "em_tol", "max_em_iters",
                 "bucket_size", "num_newton_steps", "num_workers", "subject_prior_center",
-                "transition_strength_subject", "seed",
+                "transition_strength_subject", "init_fit", "seed",
             )
         }
 

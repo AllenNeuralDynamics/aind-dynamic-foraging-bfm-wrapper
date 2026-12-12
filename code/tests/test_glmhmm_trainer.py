@@ -309,6 +309,88 @@ class TestFit(unittest.TestCase):
                              original["glmhmm/global/train_data_sha256"])
             self.assertEqual(rescored["glmhmm/global/loaded_data_check"], "train_data_sha256")
 
+    def test_split_states_keep_the_smaller_fit_likelihood(self):
+        """Each state split into equal copies, with no noise, predicts exactly as the K0 fit."""
+        from aind_dynamic_foraging_models.glm_hmm import (
+            GLMHMM,
+            make_buckets,
+            predictive_log_probs,
+        )
+        from jax.experimental import enable_x64
+
+        from model_trainers.glmhmm_trainer import _split_states
+
+        bundle = self._bundle()
+        with tempfile.TemporaryDirectory() as out:
+            self._trainer(out, save_posteriors=False,
+                          select_on_train_subjects=False).fit(bundle)
+            saved = json.loads((Path(out) / "glmhmm" / "fit.json").read_text())["global"]
+        arrays = {"initial_probs": np.asarray(saved["initial_probs"]),
+                  "transition_matrix": np.asarray(saved["transition_matrix"]),
+                  **{k: np.asarray(v) for k, v in saved["emissions"].items()}}
+        records = _sessions(bundle.raw, bundle.metadata["train_session_ids"])
+        buckets = make_buckets([(r["choices"], r["rewards"]) for r in records], 2)
+
+        def log_lik(num_states, start):
+            """Summed one-step predictive log probability of the observed choices."""
+            model = GLMHMM(num_states, 2, "hurdle")
+            with enable_x64():
+                params, _ = model.initialize(**start)
+            lp = predictive_log_probs(model, params, buckets)
+            return sum(lp[i][np.arange(len(r["choices"])), r["choices"]].sum()
+                       for i, r in enumerate(records))
+
+        reference = log_lik(2, arrays)
+        for num_states in (4, 6):
+            split = _split_states(arrays, num_states)
+            self.assertEqual(split["transition_matrix"].shape, (num_states, num_states))
+            np.testing.assert_allclose(split["transition_matrix"].sum(1), 1.0, rtol=1e-12)
+            np.testing.assert_allclose(log_lik(num_states, split), reference, rtol=1e-10)
+        for num_states in (2, 3):   # not a larger multiple of K0 = 2
+            with self.assertRaises(ValueError):
+                _split_states(arrays, num_states)
+
+    def test_a_global_fit_started_from_a_smaller_fit(self):
+        """init_fit: start 0 is the noiseless split; the kept fit is never below its start."""
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            self._trainer(first, save_posteriors=False,
+                          select_on_train_subjects=False).fit(self._bundle())
+            seed = Path(first) / "glmhmm" / "fit.json"
+            grown = self._trainer(second, num_states=4, save_posteriors=False,
+                                  init_fit=str(seed)).fit(self._bundle())
+            joints = grown["glmhmm/global/restart_log_joints"]
+            self.assertEqual(len(joints), 1 + 2)   # the noiseless split + num_restarts
+            self.assertEqual(grown["glmhmm/global/log_joint"], max(joints))
+            # EM never lowers the log joint: the floor is the split's own K-state log joint.
+            self.assertGreaterEqual(joints[0], grown["glmhmm/global/init_fit_start_log_joint"])
+            self.assertGreaterEqual(grown["glmhmm/global/log_joint"],
+                                    grown["glmhmm/global/init_fit_start_log_joint"])
+            self.assertEqual(grown["glmhmm/global/init_fit"], str(seed))
+            self.assertEqual(grown["glmhmm/global/init_fit_num_states"], 2)
+            self.assertEqual(grown["glmhmm/global/init_fit_sha256"],
+                             hashlib.sha256(seed.read_bytes()).hexdigest())
+            self.assertEqual(grown["glmhmm/global/init_fit_data_check"], "train_data_sha256")
+            self.assertIn("heldout/eval_likelihood", grown)
+            record = json.loads((Path(second) / "glmhmm" / "fit.json").read_text())
+            self.assertEqual(record["config"]["init_fit"], str(seed))
+            self.assertEqual(np.asarray(record["global"]["transition_matrix"]).shape, (4, 4))
+            # Refused: K not a larger multiple of K0, another emission or global prior, other
+            # training sessions, and init_fit together with global_fit_dir.
+            for kwargs in ({"num_states": 3}, {"num_states": 2}, {"emission": "reference"},
+                           {"prior_sigma_global": 1.0}):
+                with self.assertRaises(ValueError, msg=kwargs):
+                    self._trainer(second, **{"num_states": 4, **kwargs},
+                                  init_fit=str(seed)).fit(self._bundle())
+            saved = json.loads(seed.read_text())
+            saved["summary"]["glmhmm/global/train_data_sha256"] = "0" * 64
+            seed.write_text(json.dumps(saved))
+            with self.assertRaises(ValueError):
+                self._trainer(second, num_states=4, init_fit=str(seed)).fit(self._bundle())
+            with self.assertRaises(ValueError):
+                self._trainer(second, num_states=4, init_fit=str(seed), global_fit_dir=first)
+
     @unittest.skipUnless(HAS_PRIOR_MEAN, "needs aind-dynamic-foraging-models >= 0.27.0")
     def test_subject_prior_centre(self):
         """Centring the refit prior on the global weights changes the refits; others refused."""
