@@ -629,6 +629,13 @@ def simulate_model_sessions(
 
     run = _coerce_resolved_run(resolved_run)
     _validate_multisubject_analysis_split(run)
+    choice_coding = (run.run_config.get("data") or {}).get("choice_coding") or "scalar"
+    if choice_coding != "scalar":
+        # The rollout writes each sampled choice back as ONE scalar input column.
+        raise NotImplementedError(
+            f"Post-training simulation supports data.choice_coding='scalar' only; this run "
+            f"uses {choice_coding!r}. See aind-dynamic-foraging-bfm-wrapper#135."
+        )
     if run.ignore_policy not in ("exclude", "include"):
         raise NotImplementedError(
             "Post-training simulation supports ignore_policy in "

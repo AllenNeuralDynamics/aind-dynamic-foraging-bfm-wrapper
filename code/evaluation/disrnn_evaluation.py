@@ -722,10 +722,18 @@ def load_disrnn_heldout_subject_data(config_source: Any) -> dict[str, Any]:
     if len(df_test) == 0:
         raise ValueError("Held-out test selection resulted in an empty dataset.")
 
+    from data_loaders.mice import apply_choice_coding  # noqa: PLC0415
+
+    df_test, features = apply_choice_coding(
+        df_test,
+        features=heldout_cfg.features,
+        choice_coding=heldout_cfg.choice_coding,
+        ignore_policy=heldout_cfg.ignore_policy,
+    )
     dataset_test = dl.create_disrnn_dataset(
         df_test,
         ignore_policy=heldout_cfg.ignore_policy,
-        features=heldout_cfg.features,
+        features=features,
         batch_size=heldout_cfg.batch_size,
         batch_mode=heldout_cfg.batch_mode,
     )

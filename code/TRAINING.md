@@ -523,6 +523,18 @@ split (applied **per subject** in multisubject mode via
 `subject_index` prepended). `ignore_policy` controls no-response trials
 (`exclude` → 2 classes, `include` → 3).
 
+### Choice coding (`data.choice_coding`)
+
+How the previous choice enters the input. `scalar` (default) is one channel:
+0 = left, 1 = right, 2 = ignore. Because the GRU's input map is linear, a 3-way
+model then receives ignore as "right, one more step". `onehot` replaces that channel
+with three 0/1 channels (left, right, ignore), followed by reward and any timing
+inputs; the first trial and padding stay −1 on every channel. `onehot` needs
+`ignore_policy: include` and is refused otherwise. The held-out loaders rebuild the
+same coding from the run's config. Tools that read the choice from the input
+(`gru_counterfactual`, the generative rollout) refuse a one-hot run until they are
+ported; `gru_step.run_ablated`'s per-input means assume scalar coding (#135).
+
 ### Optional timing inputs — reaction time & lick counts (`data.timing_features`)
 
 Off by default. When enabled, the loader appends **previous-trial** reaction time

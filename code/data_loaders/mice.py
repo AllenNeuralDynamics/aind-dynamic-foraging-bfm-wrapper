@@ -39,7 +39,73 @@ BASE_DISRNN_FEATURES: Mapping[str, str] = {
     "rewarded": "prev reward",
 }
 
+# ``data.choice_coding``: how the previous choice enters the input. "scalar" is the
+# single ``animal_response`` channel (0 = left, 1 = right, 2 = ignore); "onehot"
+# replaces it with one 0/1 channel per choice, in this order.
+CHOICE_CODINGS = ("scalar", "onehot")
+ONEHOT_CHOICE_FEATURES: Mapping[str, str] = {
+    "choice_left": "prev left",
+    "choice_right": "prev right",
+    "choice_ignore": "prev ignore",
+}
+
 logger = logging.getLogger(__name__)
+
+
+def resolve_choice_coding(value: object) -> str:
+    """Validate a ``data.choice_coding`` value; ``None`` means "scalar"."""
+    coding = "scalar" if value is None else str(value)
+    if coding not in CHOICE_CODINGS:
+        raise ValueError(f"data.choice_coding must be one of {CHOICE_CODINGS}, got {value!r}")
+    return coding
+
+
+def apply_choice_coding(
+    df: pd.DataFrame,
+    *,
+    features: Mapping[str, str] | None,
+    choice_coding: object,
+    ignore_policy: str,
+) -> tuple[pd.DataFrame, Mapping[str, str] | None]:
+    """Return ``df`` and the ``features`` map for the configured choice coding.
+
+    "scalar" returns both unchanged. "onehot" derives one 0/1 column per choice
+    from ``animal_response`` and puts them where the ``animal_response`` input was,
+    so the inputs read left, right, ignore, reward, then any timing features. The
+    first trial and padding stay -1 on every channel, as for the scalar input.
+    """
+    if resolve_choice_coding(choice_coding) == "scalar":
+        return df, features
+    if ignore_policy != "include":
+        raise ValueError(
+            "data.choice_coding='onehot' needs data.ignore_policy='include': a 2-way "
+            "model has no ignored trials, and one-hot left/right is the scalar input "
+            f"re-parameterised. Got ignore_policy={ignore_policy!r}."
+        )
+    base = dict(features) if features else dict(BASE_DISRNN_FEATURES)
+    # A map this function already widened (a loader's saved ``features``, reused on a
+    # second load or by a held-out rebuild) only needs its columns derived again.
+    already_coded = "animal_response" not in base and all(
+        column in base for column in ONEHOT_CHOICE_FEATURES
+    )
+    if "animal_response" not in base and not already_coded:
+        raise ValueError(
+            "data.choice_coding='onehot' replaces the 'animal_response' input, but the "
+            f"features map has none: {base}"
+        )
+    df = df.copy()
+    for value, column in enumerate(ONEHOT_CHOICE_FEATURES):
+        df[column] = (df["animal_response"] == value).astype(int)
+    if already_coded:
+        return df, base
+    widened: dict[str, str] = {}
+    for key, label in base.items():
+        if key == "animal_response":
+            widened.update(ONEHOT_CHOICE_FEATURES)
+        else:
+            widened[key] = label
+    logger.info("One-hot choice coding: input features %s", list(widened.values()))
+    return df, widened
 
 
 def _align_raw_df_with_valid_sessions(
@@ -860,6 +926,12 @@ class MiceDatasetLoader(DatasetLoader):
 
         logger.info("Loading NWBs")
         nwbs, df = ms_load.make_multisession_trials_df(results["s3_nwb_location"])
+        df, self.features = apply_choice_coding(
+            df,
+            features=self.features,
+            choice_coding=self.extras.get("choice_coding"),
+            ignore_policy=self.ignore_policy,
+        )
 
         if self.multisubject:
             metadata = {
@@ -991,6 +1063,12 @@ class MiceDatasetLoaderFromFile(DatasetLoader):
         
         if len(df) == 0:
             raise Exception("No data found after filtering")
+        df, self.features = apply_choice_coding(
+            df,
+            features=self.features,
+            choice_coding=self.extras.get("choice_coding"),
+            ignore_policy=self.ignore_policy,
+        )
 
         if self.multisubject:
             metadata = {
@@ -1254,6 +1332,12 @@ class MiceSnapshotDatasetLoader(DatasetLoader):
             # Ties the shuffled-arm permutation to the run seed, so seed
             # replicates of that arm see DIFFERENT permutations.
             run_seed=self.seed,
+        )
+        df, self.features = apply_choice_coding(
+            df,
+            features=self.features,
+            choice_coding=self.extras.get("choice_coding"),
+            ignore_policy=self.ignore_policy,
         )
 
         if self.multisubject:
