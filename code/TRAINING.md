@@ -469,8 +469,11 @@ An input-driven HMM with GLM emissions over {left, right, ignore}. The model is
     not on the data likelihood: the weight prior counts each copy, so log joints are not
     comparable across K.
   - If the kept fit is the noiseless split, its copies stay identical in every refit too, so
-    each copy sees half its state's data under the full per-state prior: the refits act as the
-    K0 model with a tighter prior (σ / √(K/K0), c · K/K0). Compare K at each K's own best prior.
+    each of the m = K / K0 copies sees 1/m of its state's posterior counts under the full
+    per-state prior. The refits then act as the K0 model with a tighter prior: weight SD σ / √m
+    and, with `transition_strength_subject` = c, c · m pseudo-transitions per row. The default
+    Dirichlet transition prior and the initial-state prior scale differently. Compare K at each
+    K's own best prior.
   - The file is checked like a `global_fit_dir` file, on `emission`, `n_lags`, `design`,
     `num_newton_steps`, `prior_sigma_global`, `transition_alpha_global`, `stickiness` and its
     training sessions. Logged: `glmhmm/global/init_fit`, `glmhmm/global/init_fit_sha256`,
