@@ -785,6 +785,8 @@ environment.
 > Add a dated entry (newest first) whenever you add or change a feature.
 
 ### 2026-12-12
+- **`data.choice_coding`** (#135): `scalar` (default) or `onehot` previous-choice input for 3-way
+  models; the held-out loaders rebuild the same coding. See §6 "Choice coding".
 - **`GLMHMMTrainer`: `init_fit`.** The global fit can start from an earlier fit with K0 states,
   each split into K / K0 equal copies, plus a noiseless start whose K-state log joint the kept
   fit never falls below (#133). See §5 "glmhmm specifics".
