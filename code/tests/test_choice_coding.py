@@ -198,6 +198,16 @@ class TestToolsRefuseAnUnknownCoding(unittest.TestCase):
             with self.assertRaisesRegex(NotImplementedError, "choice_coding"):
                 ga.simulate_model_sessions(run, animal_sessions=None)
 
+    def test_rollout_refuses_timing_inputs(self):
+        from post_training_analysis import generative_analysis as ga
+
+        run = types.SimpleNamespace(run_config={"data": {"choice_coding": "onehot",
+                                                         "timing_features": {"enabled": True}}})
+        with mock.patch.object(ga, "_coerce_resolved_run", return_value=run), \
+                mock.patch.object(ga, "_validate_multisubject_analysis_split"):
+            with self.assertRaisesRegex(NotImplementedError, "timing_features"):
+                ga.simulate_model_sessions(run, animal_sessions=None)
+
     def test_counterfactual_refuses_an_unknown_coding(self):
         from post_training_analysis import gru_counterfactual as gc
 

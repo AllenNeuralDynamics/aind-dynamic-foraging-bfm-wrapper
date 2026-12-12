@@ -649,6 +649,12 @@ def simulate_model_sessions(
             f"Post-training simulation supports data.choice_coding in {_ROLLOUT_CHOICE_CODINGS}; "
             f"this run uses {choice_coding!r}."
         )
+    from utils.trial_timing_features import resolve_timing_config  # noqa: PLC0415
+
+    if resolve_timing_config((run.run_config.get("data") or {}).get("timing_features")).enabled:
+        # The rollout writes only the choice/reward observation into the trailing input columns;
+        # it has no reaction times or lick counts to feed, so a timing run would get garbage.
+        raise NotImplementedError("Post-training simulation does not support data.timing_features.")
     if run.ignore_policy not in ("exclude", "include"):
         raise NotImplementedError(
             "Post-training simulation supports ignore_policy in "

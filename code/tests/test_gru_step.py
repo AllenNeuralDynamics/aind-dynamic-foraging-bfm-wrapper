@@ -111,7 +111,7 @@ class TestGruStep(unittest.TestCase):
         index = np.where(obs[..., 0] < 0, 4, np.where(choice == 2, 5, 2 * choice + reward))
         self.assertTrue((index == 5).any() and (index < 4).any())
         np.testing.assert_allclose(ablated, np.asarray(step.logit_diff(means[index])), atol=1e-5)
-        with self.assertRaisesRegex(ValueError, "ignore"):
+        with self.assertRaisesRegex(ValueError, "6 rows"):
             step.run_ablated(obs, c, np.eye(H, dtype=np.float32), means[:5], choice_coding="onehot")
 
     def test_decode_observation_reads_both_codings(self) -> None:

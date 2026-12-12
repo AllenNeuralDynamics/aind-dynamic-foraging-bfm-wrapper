@@ -84,7 +84,7 @@ class GruStep:
         basis: [H, k] orthonormal columns; mean: [H], or [5, H] / [6, H] for conditional
         replacement — rows 0–3 the mean state after each engaged input (index 2·choice + reward
         of the input just received), row 4 for a session's first step (no previous trial), row 5
-        after an ignore (3-action runs; a [5, H] mean raises if ``obs_seq`` holds an ignore).
+        after an ignore (required, [6, H], when the readout has 3 actions).
         ``choice_coding`` is the run's ``data.choice_coding``: "scalar" reads the choice from
         obs[..., 0] and the reward from obs[..., 1]; "onehot" decodes the left/right/ignore flags
         obs[..., 0:3] and reads the reward from obs[..., 3]. Returns logit_diff [T, B]. With
@@ -94,10 +94,9 @@ class GruStep:
         """
         h0 = jnp.zeros(obs_seq.shape[1:-1] + (self.hidden_size,)) if h0 is None else h0
         basis, mean = jnp.asarray(basis), jnp.asarray(mean)
-        if mean.ndim > 1 and mean.shape[0] < 6:
-            choice, _ = _decode_observation(jnp.asarray(obs_seq), choice_coding)
-            if bool(jnp.any(choice == 2)):
-                raise ValueError("obs_seq holds an ignore input; pass a [6, H] mean (row 5 = after an ignore).")
+        n_rows = 6 if int(self.readout_w.shape[-1]) == 3 else 5  # 3-action readout: ignore row 5
+        if mean.ndim > 1 and mean.shape[0] < n_rows:  # a shape check, so it also holds under jit
+            raise ValueError(f"a conditional mean for this readout needs {n_rows} rows, got {mean.shape[0]}.")
 
         def ablate(h, obs):
             if mean.ndim == 1:
