@@ -83,7 +83,12 @@ def apply_choice_coding(
             f"re-parameterised. Got ignore_policy={ignore_policy!r}."
         )
     base = dict(features) if features else dict(BASE_DISRNN_FEATURES)
-    if "animal_response" not in base:
+    # A map this function already widened (a loader's saved ``features``, reused on a
+    # second load or by a held-out rebuild) only needs its columns derived again.
+    already_coded = "animal_response" not in base and all(
+        column in base for column in ONEHOT_CHOICE_FEATURES
+    )
+    if "animal_response" not in base and not already_coded:
         raise ValueError(
             "data.choice_coding='onehot' replaces the 'animal_response' input, but the "
             f"features map has none: {base}"
@@ -91,6 +96,8 @@ def apply_choice_coding(
     df = df.copy()
     for value, column in enumerate(ONEHOT_CHOICE_FEATURES):
         df[column] = (df["animal_response"] == value).astype(int)
+    if already_coded:
+        return df, base
     widened: dict[str, str] = {}
     for key, label in base.items():
         if key == "animal_response":

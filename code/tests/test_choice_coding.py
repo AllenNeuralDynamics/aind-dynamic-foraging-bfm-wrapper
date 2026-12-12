@@ -97,6 +97,17 @@ class TestApplyChoiceCoding(unittest.TestCase):
         )
         self.assertEqual(list(features.values()), ONEHOT_LABELS + ["prev log RT"])
 
+    def test_onehot_accepts_an_already_coded_map(self):
+        # A loader keeps the widened map; a second load or a held-out rebuild reuses it.
+        _, first = apply_choice_coding(
+            _frame(), features=None, choice_coding="onehot", ignore_policy="include"
+        )
+        out, second = apply_choice_coding(
+            _frame(), features=first, choice_coding="onehot", ignore_policy="include"
+        )
+        self.assertEqual(second, first)
+        self.assertIn("choice_ignore", out.columns)
+
     def test_onehot_columns_match_response(self):
         df = _frame()
         out, _ = apply_choice_coding(
@@ -151,6 +162,8 @@ class TestLoaderAndHeldoutPaths(unittest.TestCase):
                 batch_size=None, batch_mode="single", choice_coding="onehot",
             )
             bundle = loader.load()
+            again = loader.load()  # the loader now holds the widened map
+        self.assertEqual(list(again.train_set.x_names), ONEHOT_LABELS)
         self.assertEqual(list(bundle.train_set.x_names), ONEHOT_LABELS)
         self.assertEqual(bundle.train_set.get_all()["xs"].shape[-1], 4)
         self.assertEqual(bundle.metadata["choice_coding"], "onehot")
