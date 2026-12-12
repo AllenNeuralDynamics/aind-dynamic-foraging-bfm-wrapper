@@ -457,6 +457,25 @@ An input-driven HMM with GLM emissions over {left, right, ignore}. The model is
   - Logged: `glmhmm/global/loaded_from`, `glmhmm/global/loaded_sha256` (of the file) and
     `glmhmm/global/loaded_data_check` (`train_data_sha256` or `num_train_trials`). Parameters
     load in float64 and are checked to equal the saved values.
+- **Starting from a smaller fit** (`model.init_fit`, default `null`). The path to an earlier
+  run's `fit.json` with K0 states, K a larger multiple of K0. The global fit then starts from
+  that fit instead of from the K = 1 weights: each K0 state is split into K / K0 equal copies
+  (weights shared; its initial probability and every transition probability into it divided
+  equally), which has exactly the K0 fit's data likelihood. Each of the `num_restarts` restarts
+  adds `init_noise` to those weights; one more start, the noiseless split, is fitted first.
+  - Entry 0 of `glmhmm/global/restart_log_joints` is the noiseless split. EM never lowers the
+    log joint, so the kept fit's is at least `glmhmm/global/init_fit_start_log_joint`, the
+    split's own K-state log joint before any update. This is a floor on the K-state objective,
+    not on the data likelihood: the weight prior counts each copy, so log joints are not
+    comparable across K.
+  - If the kept fit is the noiseless split, its copies stay identical in every refit too, so
+    each copy sees half its state's data under the full per-state prior: the refits act as the
+    K0 model with a tighter prior (σ / √(K/K0), c · K/K0). Compare K at each K's own best prior.
+  - The file is checked like a `global_fit_dir` file, on `emission`, `n_lags`, `design`,
+    `num_newton_steps`, `prior_sigma_global`, `transition_alpha_global`, `stickiness` and its
+    training sessions. Logged: `glmhmm/global/init_fit`, `glmhmm/global/init_fit_sha256`,
+    `glmhmm/global/init_fit_num_states` and `glmhmm/global/init_fit_data_check`. Not with
+    `global_fit_dir` (AllenNeuralDynamics/aind-dynamic-foraging-bfm-wrapper#133).
 - **Compiled-code releases.** XLA's CPU JIT maps memory for every compiled executable (about
   25 maps each) and never unmaps it, and a fit compiles one per bucket shape. The kernel caps a
   process at `vm.max_map_count` (65,530 on the HPC), so study 14's hurdle K ≥ 5 runs were killed
@@ -749,6 +768,11 @@ environment.
 ## Changelog
 
 > Add a dated entry (newest first) whenever you add or change a feature.
+
+### 2026-12-12
+- **`GLMHMMTrainer`: `init_fit`.** The global fit can start from an earlier fit with K0 states,
+  each split into K / K0 equal copies, plus a noiseless start whose K-state log joint the kept
+  fit never falls below (#133). See §5 "glmhmm specifics".
 
 ### 2026-11-16
 - **Split digests (#131).** Every run logs `split/<role>/{sessions,trials}_sha256` so reports

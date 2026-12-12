@@ -7,7 +7,8 @@ identical ``DatasetBundle`` and is scored on the identical trials and split (stu
 Protocol (Ashwood et al.'s global-then-individual recipe, aligned with the GRU's split):
 
 1. **Global fit** on the training cohort's *train* sessions only -- what the GRU trains on.
-   K = 1 is fitted first (convex); K > 1 starts from its weights plus noise, with restarts.
+   K = 1 is fitted first (convex); K > 1 starts from its weights plus noise, with restarts,
+   or, with ``init_fit``, from a smaller fit's states split into copies (``_split_states``).
 2. **Zero-shot**: held-out subjects' eval sessions scored with the global parameters ->
    ``heldout/zero_shot/*``: the same trials as the matched score, so the pair shows what the
    per-subject refit buys. Deliberately *not* ``heldout/test_likelihood``: the GRU fills that
