@@ -328,10 +328,14 @@ class GLMHMMTrainer(ModelTrainer):
         init_fit : str, optional
             Start the global fit from an earlier run's ``fit.json`` with K0 states, K a larger
             multiple of K0, instead of from the K = 1 weights: each K0 state is split into
-            K / K0 equal copies (``_split_states``), which predicts exactly as the K0 fit, and
-            every restart adds ``init_noise`` to those weights. One more start, the noiseless
-            split, is fitted first and is entry 0 of ``glmhmm/global/restart_log_joints``, so
-            the kept fit is never below the K0 solution. The file must match this run's
+            K / K0 equal copies (``_split_states``), which has exactly the K0 fit's data
+            likelihood, and every restart adds ``init_noise`` to those weights. One more start,
+            the noiseless split, is fitted first and is entry 0 of
+            ``glmhmm/global/restart_log_joints``. EM never lowers the log joint, so the kept
+            fit's K-state log joint is at least the split's own,
+            ``glmhmm/global/init_fit_start_log_joint``. That is a floor on the K-state objective,
+            not on the data likelihood: the K-state weight prior counts each copy's weights,
+            so log joints are not comparable across K. The file must match this run's
             emission, lags, design and global prior, and its training sessions; its path,
             sha256 and K0 are recorded. Not with ``global_fit_dir``.
         select_on_train_subjects : bool
@@ -477,6 +481,8 @@ class GLMHMMTrainer(ModelTrainer):
             "glmhmm/global/init_fit_sha256": digest,
             "glmhmm/global/init_fit_num_states": len(arrays["initial_probs"]),
             "glmhmm/global/init_fit_data_check": check,
+            # The split's K-state log joint before any EM update: the kept fit is never below it.
+            "glmhmm/global/init_fit_start_log_joint": float(floor.log_joint[0]),
         }
 
     def _read_fit(self, path, train_records, keys):

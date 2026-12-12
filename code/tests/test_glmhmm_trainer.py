@@ -351,7 +351,7 @@ class TestFit(unittest.TestCase):
                 _split_states(arrays, num_states)
 
     def test_a_global_fit_started_from_a_smaller_fit(self):
-        """init_fit: start 0 is the noiseless split, the best start is never below it."""
+        """init_fit: start 0 is the noiseless split; the kept fit is never below its start."""
         import hashlib
 
         with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
@@ -363,6 +363,10 @@ class TestFit(unittest.TestCase):
             joints = grown["glmhmm/global/restart_log_joints"]
             self.assertEqual(len(joints), 1 + 2)   # the noiseless split + num_restarts
             self.assertEqual(grown["glmhmm/global/log_joint"], max(joints))
+            # EM never lowers the log joint: the floor is the split's own K-state log joint.
+            self.assertGreaterEqual(joints[0], grown["glmhmm/global/init_fit_start_log_joint"])
+            self.assertGreaterEqual(grown["glmhmm/global/log_joint"],
+                                    grown["glmhmm/global/init_fit_start_log_joint"])
             self.assertEqual(grown["glmhmm/global/init_fit"], str(seed))
             self.assertEqual(grown["glmhmm/global/init_fit_num_states"], 2)
             self.assertEqual(grown["glmhmm/global/init_fit_sha256"],
