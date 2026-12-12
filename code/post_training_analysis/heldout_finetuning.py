@@ -571,6 +571,30 @@ def _attach_heldout_timing_features(
     return df, feature_map
 
 
+def _apply_heldout_choice_coding(
+    df: pd.DataFrame,
+    *,
+    source_data_cfg: Mapping[str, Any],
+) -> tuple[pd.DataFrame, Mapping[str, Any]]:
+    """Code the held-out previous choice as the source run did (``data.choice_coding``).
+
+    Same reason as the timing inputs above: the held-out bundle is built here, not by
+    the training loader, so a one-hot run would otherwise get a narrower input than its
+    trained weights. Call after the timing inputs, so the feature order matches training.
+    """
+    from data_loaders.mice import apply_choice_coding
+
+    df, feature_map = apply_choice_coding(
+        df,
+        features=source_data_cfg.get("features"),
+        choice_coding=source_data_cfg.get("choice_coding"),
+        ignore_policy=str(source_data_cfg.get("ignore_policy", "exclude")),
+    )
+    if feature_map is not source_data_cfg.get("features"):
+        source_data_cfg = {**source_data_cfg, "features": feature_map}
+    return df, source_data_cfg
+
+
 def _build_local_heldout_bundle(
     *,
     heldout_df: pd.DataFrame,
@@ -874,6 +898,9 @@ def _build_global_heldout_bundle(
         )
         if timing_feature_map is not None:
             source_data_cfg = {**source_data_cfg, "features": timing_feature_map}
+        heldout_df, source_data_cfg = _apply_heldout_choice_coding(
+            heldout_df, source_data_cfg=source_data_cfg
+        )
         local_bundle = _build_local_heldout_bundle(
             heldout_df=heldout_df,
             heldout_subject_ids=heldout_subject_ids,

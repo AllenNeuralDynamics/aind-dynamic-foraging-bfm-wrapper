@@ -48,6 +48,13 @@ def load_gru_split(model_dir: str | Path, *, split: str = "eval",
     _, bundle = lc._load_training_bundle_for_run(run)
     payload = lc._build_training_split_payloads(bundle)[split]
     metadata = dict(getattr(bundle, "metadata", {}) or {})
+    choice_coding = metadata.get("choice_coding") or "scalar"
+    if choice_coding != "scalar":
+        # choice_col / reward_col below assume ONE previous-choice column.
+        raise NotImplementedError(
+            f"gru_counterfactual supports data.choice_coding='scalar' only; this run uses "
+            f"{choice_coding!r}. See aind-dynamic-foraging-bfm-wrapper#135."
+        )
     make_network, params, ignore_policy = lc._build_gru_network(run, metadata=metadata)
     raw = lc._normalize_raw_dataframe(payload["raw_df"])
     if ignore_policy == "exclude":

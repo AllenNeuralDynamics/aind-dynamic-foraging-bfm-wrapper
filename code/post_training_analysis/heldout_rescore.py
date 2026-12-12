@@ -186,8 +186,11 @@ def build_rescore_bundle(
     )
     if timing_feature_map is not None:
         source_data_cfg = {**source_data_cfg, "features": timing_feature_map}
+    heldout_df, source_data_cfg = hf._apply_heldout_choice_coding(
+        heldout_df, source_data_cfg=source_data_cfg
+    )
 
-    kept = mice_loader._align_raw_df_with_valid_sessions(heldout_df, ignore_policy=ignore_policy)
+    kept =mice_loader._align_raw_df_with_valid_sessions(heldout_df, ignore_policy=ignore_policy)
     loader_sessions = kept[["subject_id", "ses_idx"]].rename(columns={"ses_idx": "session_id"})
     split, report = reconcile_session_roles(
         loader_sessions, roles, subjects=[str(s) for s in subject_ids], swap=swap
