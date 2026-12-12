@@ -62,8 +62,8 @@ in-repo `data_loaders.disrnn_dataset` builder (vendored from the retired
 | `post_training_analysis/baseline_rl_analysis.py` | Baseline-RL analysis from fitted per-session parameters |
 | `post_training_analysis/heldout_finetuning.py` | Held-out subject embedding fine-tuning (**training-adjacent**, [§7](#7-training-adjacent-exceptions)) |
 | `post_training_analysis/gru_trial_states.py` | `extract_gru_trial_states`: one forward pass of a saved 2-action GRU over a training-bundle split → flat per-trial table (hidden states, logits, task-state columns) in the `state-space-*` schema, with likelihood and readout-alignment checks |
-| `post_training_analysis/gru_counterfactual.py` | Rebuild a GRU run's network + model-input tensor for a split and run it on edited inputs (`reward_flip_effects`: Δlogit after flipping one trial's reward) |
-| `post_training_analysis/gru_step.py` | `GruStep`: the trained multisubject GRU's update with the context as a free input (`step`, `logit_diff`, `jacobian`, `run`) plus `subject_context` (the network's own embedding + session-delta module), `find_fixed_points` (forward iteration + damped Newton) and `run_ablated` (mean-replacement ablation of a subspace at every step, global or per-input means; full or memory-only; per-input means assume 2-action inputs); parity-tested against Haiku |
+| `post_training_analysis/gru_counterfactual.py` | Rebuild a GRU run's network + model-input tensor for a split and run it on edited inputs (`reward_flip_effects`: Δlogit after flipping one trial's reward); edits take choices as 0/1/2 in either `data.choice_coding` |
+| `post_training_analysis/gru_step.py` | `GruStep`: the trained multisubject GRU's update with the context as a free input (`step`, `logit_diff`, `jacobian`, `run`) plus `subject_context` (the network's own embedding + session-delta module), `find_fixed_points` (forward iteration + damped Newton) and `run_ablated` (mean-replacement ablation of a subspace at every step, global or per-input means; full or memory-only; per-input means take `choice_coding=` and need a row 5 for ignore when the readout has 3 actions); parity-tested against Haiku |
 | `post_training_analysis/baseline_rl_trial_rollout.py` | `rollout_baseline_rl`: per-trial P(right) and Q of per-subject baseline-RL fits on any trial table; Q taken from the agent itself (exact; the shared recovery can be wrong for 2-learning-rate agents) |
 | `external_transfer/gru_transfer.py` | Source-GRU → external-dataset transfer cell (study 09); `python -m` entry point |
 | `post_training_analysis/heldout_rescore.py` | Re-score a finished GRU's held-out mice with an explicit `fit`/`score` session table and a swap (pass A/B); per-trial p(left/right/ignore), per-session/per-mouse log-likelihoods, per-mouse embedding, manifest, maps; `extract_heldout_trial_states` rebuilds held-out per-trial GRU states from those outputs; `python -m` entry point (**training-adjacent**, [§7](#7-training-adjacent-exceptions)) |
@@ -341,6 +341,12 @@ python -m unittest tests.test_post_training_analysis tests.test_likelihood_compa
 ## Changelog
 
 > Add a dated entry (newest first) whenever you add or change an evaluation feature.
+
+### 2026-12-12
+- **One-hot choice coding in the analysis tools** (#135): the generative rollout feeds each sampled
+  choice back in the run's `data.choice_coding` (one-hot: left, right, ignore flags + reward) and
+  refuses timing-input runs; `gru_counterfactual` edits write the flags; `gru_step.run_ablated`
+  takes `choice_coding=` and gives ignore its own mean row (5), required for a 3-action readout.
 
 ### 2026-11-14
 - **Held-out GRU states from the re-score artifact** (wrapper #129): the `heldout-rescore`

@@ -670,6 +670,47 @@ seed: 7
         self.assertEqual(ch_both[1], ch1[0])
         self.assertEqual(rw_both[1], rw1[0])
 
+    def test_run_batched_rollout_feeds_back_onehot_choices(self):
+        # A one-hot run (data.choice_coding=onehot) must get each sampled choice back as the
+        # flags (left, right, ignore) plus reward, in the last 4 input columns, with -1 on
+        # every channel before the first trial -- exactly as in training (wrapper#135).
+        seen = []
+
+        class _Runner:
+            n_actions = 3
+
+            def encode_inputs(self, subject_id, session_id, inputs, *, source_session_id=None):
+                return [float(subject_id), *list(inputs)]
+
+            def initial_state_batch(self, batch_size):
+                return np.zeros((int(batch_size), 1), dtype=float)
+
+            def step_batch(self, inputs_2d, prev_state):
+                seen.append(np.array(inputs_2d, dtype=float))
+                return np.zeros((len(inputs_2d), 3)), prev_state  # uniform over L/R/ignore
+
+        lane = {"subject_id": 5, "model_ses_idx": "a", "source_ses_idx": "a",
+                "curriculum_name": "Uncoupled Baiting", "n_trials": 40, "seed": 3}
+
+        class _Task:
+            def reset(self):
+                pass
+
+        with mock.patch.object(
+            generative_analysis, "_build_curriculum_matched_task", side_effect=lambda **kw: _Task()
+        ), mock.patch.object(generative_analysis, "_step_task_reward", side_effect=lambda task, a: 1.0):
+            choices, rewards = generative_analysis._run_batched_rollout(
+                _Runner(), [lane], n_actions=3, choice_coding="onehot"
+            )
+
+        self.assertEqual(seen[0].shape, (1, 5))  # subject index + 4 observation channels
+        np.testing.assert_array_equal(seen[0][0], [5.0, -1.0, -1.0, -1.0, -1.0])
+        self.assertEqual(set(choices[0]), {0.0, 1.0, 2.0})  # every action sampled at least once
+        for t in range(1, len(choices[0])):
+            c, r = int(choices[0][t - 1]), rewards[0][t - 1]
+            np.testing.assert_array_equal(seen[t][0, 1:], [c == 0, c == 1, c == 2, r])
+            self.assertEqual(r, 0.0 if c == 2 else 1.0)
+
     def test_build_curriculum_matched_task_maps_family_and_version_variants(self):
         # Family-level mapping (coupled/uncoupled + baiting), robust to curriculum
         # *version* suffixes like "2p3". NOTE: deliberately family-only (default

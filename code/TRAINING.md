@@ -531,9 +531,9 @@ model then receives ignore as "right, one more step". `onehot` replaces that cha
 with three 0/1 channels (left, right, ignore), followed by reward and any timing
 inputs; the first trial and padding stay −1 on every channel. `onehot` needs
 `ignore_policy: include` and is refused otherwise. The held-out loaders rebuild the
-same coding from the run's config. Tools that read the choice from the input
-(`gru_counterfactual`, the generative rollout) refuse a one-hot run until they are
-ported; `gru_step.run_ablated`'s per-input means assume scalar coding (#135).
+same coding from the run's config, and so do `gru_counterfactual` (callers still pass
+choices as 0/1/2) and the generative rollout. `gru_step.run_ablated` has no run config:
+pass `choice_coding=` for per-input means (#135).
 
 ### Optional timing inputs — reaction time & lick counts (`data.timing_features`)
 
@@ -785,6 +785,8 @@ environment.
 > Add a dated entry (newest first) whenever you add or change a feature.
 
 ### 2026-12-12
+- **`data.choice_coding`** (#135): `scalar` (default) or `onehot` previous-choice input for 3-way
+  models; the held-out loaders rebuild the same coding. See §6 "Choice coding".
 - **`GLMHMMTrainer`: `init_fit`.** The global fit can start from an earlier fit with K0 states,
   each split into K / K0 equal copies, plus a noiseless start whose K-state log joint the kept
   fit never falls below (#133). See §5 "glmhmm specifics".
