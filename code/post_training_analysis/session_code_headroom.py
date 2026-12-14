@@ -376,10 +376,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--n-fit", default="25,50,100,200", help="Test A: fit-prefix lengths.")
     parser.add_argument("--lags", default="1,3,5", help="Test B: lags in scored-session order.")
-    parser.add_argument("--sigma-multipliers", default="0.1,0.3,1,3",
+    parser.add_argument("--sigma-multipliers", default="0.1,0.3,1,3,10",
                         help="σ grid, in units of the held-out subject codes' spread.")
     parser.add_argument("--n-steps", type=int, default=300)
-    parser.add_argument("--lr", type=float, default=0.05)
+    parser.add_argument("--lr-multiplier", type=float, default=0.5,
+                        help="Adam's first step size, in units of the subject codes' spread.")
     parser.add_argument("--min-scored", type=int, default=50, help="Test A: least trials left to score.")
     parser.add_argument("--seed", type=int, default=0, help="Pairs for the A_other / B_random controls.")
     parser.add_argument("--max-sessions", type=int, default=None, help="Smoke runs: first K scored sessions.")
@@ -425,8 +426,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     codes = embeddings[[c for c in embeddings.columns if c.startswith("emb_")]].to_numpy()
     spread = float(np.sqrt(np.mean(np.var(codes, axis=0))))
     sigmas = [m * spread for m in _floats(args.sigma_multipliers)]
+    lr = args.lr_multiplier * spread  # a step on the scale of the codes, not a fixed number
 
-    fitter = DeltaFitter(step, n_steps=args.n_steps, lr=args.lr)
+    fitter = DeltaFitter(step, n_steps=args.n_steps, lr=lr)
     scores, deltas = run_headroom(
         fitter, batch, n_fit=_ints(args.n_fit), lags=_ints(args.lags), sigmas=sigmas,
         min_scored=args.min_scored, seed=args.seed,
@@ -451,7 +453,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "n_fit": _ints(args.n_fit),
         "lags": _ints(args.lags),
         "n_steps": args.n_steps,
-        "lr": args.lr,
+        "lr_multiplier": args.lr_multiplier,
+        "lr": lr,
         "min_scored": args.min_scored,
         "seed": args.seed,
         "max_sessions": args.max_sessions,
