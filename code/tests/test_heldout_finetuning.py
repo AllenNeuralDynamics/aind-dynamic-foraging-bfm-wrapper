@@ -629,7 +629,7 @@ class TestHeldoutSubjectFinetuning(unittest.TestCase):
         k_by_session = self._session_number_by_session(self.full_snapshot_df)
         for name in ("full_snapshot_df", "train_snapshot_df", "heldout_snapshot_df"):
             df = getattr(self, name)
-            df["session_number"] = df["source_ses_idx"].astype(str).map(k_by_session)
+            df[mice_loader.SESSION_NUMBER_COL] = df["source_ses_idx"].astype(str).map(k_by_session)
         return k_by_session
 
     def test_gru_runner_carries_session_numbers_for_log_session_number(self) -> None:

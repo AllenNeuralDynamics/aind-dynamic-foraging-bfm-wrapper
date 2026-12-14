@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
@@ -247,7 +248,7 @@ def _trial_frame(session_numbers: dict[str, list[int]] | None) -> pd.DataFrame:
                     "earned_reward": (trial + session) % 2,
                 }
                 if session_numbers is not None:
-                    row["session_number"] = session_numbers[subject_id][session]
+                    row[mice_loader.SESSION_NUMBER_COL] = session_numbers[subject_id][session]
                 rows.append(row)
     return pd.DataFrame(rows)
 
@@ -276,7 +277,7 @@ class TestSessionNumberBundle(unittest.TestCase):
         table = bundle.metadata["session_number_by_subject_index"]
         self.assertEqual(table[index["m1"]], k["m1"])
         self.assertEqual(table[index["m2"]], k["m2"])
-        self.assertNotIn("session_number", bundle.raw.columns)
+        self.assertNotIn(mice_loader.SESSION_NUMBER_COL, bundle.raw.columns)
         cfg = _resolve(
             "log_session_number",
             table,
@@ -297,6 +298,34 @@ class TestSessionNumberBundle(unittest.TestCase):
                     "session_max_index_by_subject_index"
                 ],
             )
+
+    def test_snapshot_loader_requests_k_only_for_multisubject(self):
+        k = {"m1": [3, 3, 4, 9], "m2": [1, 2, 5, 6]}
+        requested = {}
+
+        def _fake_load(*, cols_to_retain=None, **_kwargs):
+            requested["cols"] = cols_to_retain
+            df = _trial_frame(k)
+            if mice_loader.SESSION_NUMBER_COL not in (cols_to_retain or []):
+                df = df.drop(columns=mice_loader.SESSION_NUMBER_COL)
+            return df, ["m1", "m2"]
+
+        for multisubject in (False, True):
+            with self.subTest(multisubject=multisubject), mock.patch(
+                "utils.load_mice_database.load_mice_from_database", side_effect=_fake_load
+            ):
+                bundle = mice_loader.MiceSnapshotDatasetLoader(
+                    subject_ids=["m1", "m2"],
+                    multisubject=multisubject,
+                    batch_mode="single",
+                ).load()
+                self.assertEqual(
+                    mice_loader.SESSION_NUMBER_COL in requested["cols"], multisubject
+                )
+                self.assertNotIn(mice_loader.SESSION_NUMBER_COL, bundle.raw.columns)
+                self.assertEqual(
+                    "session_number_by_subject_index" in bundle.metadata, multisubject
+                )
 
 
 class TestSessionNumberDisrnn(unittest.TestCase):

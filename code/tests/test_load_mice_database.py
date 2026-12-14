@@ -257,11 +257,42 @@ class TestLoadMiceFromDatabase(unittest.TestCase):
                 mature_only=True,
                 cols_to_retain=[*DEFAULT_COLS, load_mice_database.SESSION_NUMBER_COL],
             )
-        k_by_session = df.groupby("ses_idx")["session_number"].first().to_dict()
+        k_by_session = (
+            df.groupby("ses_idx")[load_mice_database.SESSION_NUMBER_COL].first().to_dict()
+        )
         self.assertEqual(
             k_by_session,
             {"m_2024-01-02_1": 2, "m_2024-01-02_2": 2, "m_2024-01-09_1": 4},
         )
+
+    def test_session_number_through_the_selection_pipeline(self):
+        # The ratio pipeline reads every subject's sessions; k still ranks all of the mouse's
+        # dates, including an off-curriculum, non-mature first session that is not returned.
+        sessions = _RANKING_DF.copy()
+        c04 = sessions.index[sessions["subject_id"] == "c04"]
+        first = sessions.loc[c04, "session_date"].idxmin()
+        sessions.loc[first, ["task", "current_stage_actual"]] = ["Other Task", "STAGE_1"]
+        col = load_mice_database.SESSION_NUMBER_COL
+        sel, fetch = self._patches(sessions=sessions)
+        with sel, fetch:
+            df, held_ids = load_mice_from_database(
+                split="heldout",
+                curricula=["Coupled Baiting"],
+                mature_only=True,
+                cols_to_retain=[*DEFAULT_COLS, col],
+            )
+        self.assertIn("c04", held_ids)
+        c04_sessions = sessions.loc[c04]
+        expected = dict(
+            zip(
+                c04_sessions["_session_id"],
+                c04_sessions["session_date"].rank(method="dense").astype(int),
+            )
+        )
+        returned = df[df["subject_id"] == "c04"].groupby("ses_idx")[col].first().to_dict()
+        self.assertEqual(returned, {s: expected[s] for s in returned})
+        self.assertEqual(len(returned), len(c04_sessions) - 1)
+        self.assertEqual(min(returned.values()), 2)
 
     def test_invalid_split_raises(self):
         with self.assertRaises(ValueError):

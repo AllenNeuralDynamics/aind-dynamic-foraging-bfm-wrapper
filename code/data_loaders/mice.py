@@ -54,7 +54,7 @@ logger = logging.getLogger(__name__)
 # The session-day number k that ``utils.load_mice_database`` derives from the session table
 # (its ``SESSION_NUMBER_COL``; that module is imported lazily here). When the raw trials carry
 # it, the multisubject bundle stores k per session in the session context and metadata.
-SESSION_NUMBER_COL = "session_number"
+SESSION_NUMBER_COL = "session_day_number"
 
 
 def resolve_choice_coding(value: object) -> str:
@@ -159,8 +159,6 @@ def _normalize_snapshot_cols_to_retain(
             snapshot_cols_to_retain.append(required_column)
     if "curriculum_name" not in snapshot_cols_to_retain:
         snapshot_cols_to_retain.append("curriculum_name")
-    if SESSION_NUMBER_COL not in snapshot_cols_to_retain:
-        snapshot_cols_to_retain.append(SESSION_NUMBER_COL)
     return snapshot_cols_to_retain
 
 
@@ -1333,6 +1331,12 @@ class MiceSnapshotDatasetLoader(DatasetLoader):
         if self.seed is not None:
             np.random.seed(self.seed)
 
+        cols_to_retain = self.cols_to_retain
+        if self.multisubject:
+            # The session-day number k, which the multisubject bundle keeps per session.
+            cols_to_retain = _normalize_snapshot_cols_to_retain(cols_to_retain)
+            if SESSION_NUMBER_COL not in cols_to_retain:
+                cols_to_retain.append(SESSION_NUMBER_COL)
         df, subject_ids = _load_snapshot_selection(
             split=self.split,
             subject_ids=self.subject_ids,
@@ -1342,7 +1346,7 @@ class MiceSnapshotDatasetLoader(DatasetLoader):
             heldout_every_n=self.heldout_every_n,
             subject_sample_seed=self.subject_sample_seed,
             mature_only=self.mature_only,
-            cols_to_retain=self.cols_to_retain,
+            cols_to_retain=cols_to_retain,
             snapshot=self.snapshot,
         )
 

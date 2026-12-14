@@ -86,7 +86,7 @@ DEFAULT_COLS: List[str] = [
 # the dense rank of the session's date among ALL of the mouse's session dates in the session
 # table (every task and stage), 1-based. Two sessions on one day share k. Returned only when
 # listed in ``cols_to_retain``; the GRU's ``log_session_number`` session clock reads it.
-SESSION_NUMBER_COL = "session_number"
+SESSION_NUMBER_COL = "session_day_number"
 
 # Session-metadata columns to carry from the session table onto every trial row.
 # ``task`` drives selection; ``current_stage_actual`` drives the mature-only trial
