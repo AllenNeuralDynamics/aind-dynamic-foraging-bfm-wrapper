@@ -136,7 +136,7 @@ class HeadroomTest(unittest.TestCase):
             for t in range(int(batch.length[s])):
                 p_obs = float(np.exp(ll[t, s]))
                 p_right = p_obs if target[t, s] == 1 else 1 - p_obs
-                rows.append({"ses_idx": session, "trial": t, "animal_response": int(target[t, s]),
+                rows.append({"session_id": session, "trial": t, "response": int(target[t, s]),
                              "p_left": 1 - p_right, "p_right": p_right})
         self.assertLess(check_zero_delta(self.step, batch, pd.DataFrame(rows)), 1e-5)
 

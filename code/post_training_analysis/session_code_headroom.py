@@ -189,14 +189,18 @@ def scored_session_batch(tuned: Any) -> SessionBatch:
     session_conditioning = str(tuned.architecture.get("session_encoding_type", "none")).lower() != "none"
     subj, sess, obs = split_inputs(xs[:, columns], session_conditioning=session_conditioning)
     first_rows = raw.drop_duplicates("ses_idx")
-    subject_of = dict(zip(first_rows["ses_idx"].astype(str), first_rows["subject_id"].astype(str)))
+    keys = first_rows["ses_idx"].astype(str)
+    subject_of = dict(zip(keys, first_rows["subject_id"].astype(str)))
+    # Outputs name sessions by their database id, as the re-score's tables do.
+    source_column = "source_ses_idx" if "source_ses_idx" in first_rows.columns else "ses_idx"
+    source_of = dict(zip(keys, first_rows[source_column].astype(str)))
     context = subject_context(
         tuned.make_eval_network, tuned.params,
         np.asarray(subj[0], dtype=int), np.asarray(sess[0], dtype=int),
     )
     return SessionBatch(
         subject_id=tuple(subject_of[column_sessions[i]] for i in columns),
-        session_id=tuple(column_sessions[i] for i in columns),
+        session_id=tuple(source_of[column_sessions[i]] for i in columns),
         obs=np.asarray(obs, dtype=np.float32),
         target=np.asarray(ys[:, columns, 0], dtype=int),
         context=np.asarray(context, dtype=np.float32),
@@ -205,22 +209,26 @@ def scored_session_batch(tuned: Any) -> SessionBatch:
 
 
 def check_zero_delta(step: Any, batch: SessionBatch, trial_predictions: pd.DataFrame) -> float:
-    """Max |log p| difference between this tool's δ = 0 pass and the re-score's predictions."""
+    """Max |log p| difference between this tool's δ = 0 pass and the re-score's predictions.
+
+    ``trial_predictions`` is the re-score's ``trial_predictions.csv.gz`` (``session_id`` is the
+    database session id, ``response`` the observed choice).
+    """
     import jax.numpy as jnp
 
     ll = np.asarray(trial_log_likelihoods(
         step, jnp.asarray(batch.obs), jnp.asarray(batch.target), jnp.asarray(batch.context)
     ))
     preds = trial_predictions.copy()
-    preds["ses_idx"] = preds["ses_idx"].astype(str)
+    preds["session_id"] = preds["session_id"].astype(str)
     worst = 0.0
     for s, session in enumerate(batch.session_id):
-        rows = preds[preds["ses_idx"] == session].sort_values("trial")
+        rows = preds[preds["session_id"] == session].sort_values("trial")
         n = int(batch.length[s])
         if len(rows) != n:
             raise ValueError(f"Session {session}: {len(rows)} predictions, {n} trials.")
         response = batch.target[:n, s]
-        if not np.array_equal(rows["animal_response"].to_numpy(dtype=int), response):
+        if not np.array_equal(rows["response"].to_numpy(dtype=int), response):
             raise ValueError(f"Session {session}: responses differ from the re-score's.")
         probs = rows[["p_left", "p_right"]].to_numpy()
         theirs = np.log(probs[np.arange(n), response])
