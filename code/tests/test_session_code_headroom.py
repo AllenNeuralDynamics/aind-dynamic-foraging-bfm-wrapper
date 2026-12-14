@@ -53,10 +53,12 @@ def _simulate(step: GruStep, context: np.ndarray, lengths, seed: int = 1):
     return obs, target
 
 
-def _batch(obs, target, context, subjects, sessions) -> SessionBatch:
+def _batch(obs, target, context, subjects, sessions, scored=None) -> SessionBatch:
+    scored = np.ones(len(sessions), dtype=bool) if scored is None else np.asarray(scored, dtype=bool)
     return SessionBatch(
         subject_id=tuple(subjects), session_id=tuple(sessions), obs=obs, target=target,
         context=np.asarray(context, dtype=np.float32), length=(target >= 0).sum(axis=0),
+        scored=scored,
     )
 
 
@@ -69,11 +71,12 @@ class HeadroomTest(unittest.TestCase):
         planted = np.array([[0.8, -0.6, 0.4], [-0.5, 0.7, -0.3]], dtype=np.float32)
         obs, target = _simulate(self.step, base + planted, [3000, 3000])
         fitter = DeltaFitter(self.step, n_steps=400, lr=0.05)
-        delta, grad_norm = fitter.fit(obs, target, base, target >= 0, sigma=float("inf"))
+        delta, grad_norm = fitter.fit(obs, target, base, target >= 0, sigma=2.0)  # weak next to 3000 trials
         # Finite samples: each session's error is well under the planted size.
         error = np.linalg.norm(delta - planted, axis=1) / np.linalg.norm(planted, axis=1)
         self.assertTrue(np.all(error < 0.5), error)
-        self.assertTrue(np.all(grad_norm < 1.0))
+        # z units: 3000 trials make the curvature about 1e3, so a norm below 1 is within 1e-3 of the optimum.
+        self.assertTrue(np.all(grad_norm < 1.0), grad_norm)
         # A strong prior pulls δ toward 0 (the data still move it a little: 3000 trials).
         shrunk, _ = fitter.fit(obs, target, base, target >= 0, sigma=0.01)
         ratio = np.linalg.norm(shrunk, axis=1) / np.linalg.norm(delta, axis=1)
@@ -104,26 +107,44 @@ class HeadroomTest(unittest.TestCase):
         context = np.zeros((4, E), dtype=np.float32)
         obs, target = _simulate(self.step, context, [150, 160, 170, 140])
         fitter = DeltaFitter(self.step, n_steps=20, lr=0.05)
+        # Session order 01 (fit), 03 (score), 05 (fit), 07 (score), listed out of order.
         sessions = ["m_2024-01-03", "m_2024-01-01", "m_2024-01-07", "m_2024-01-05"]
-        batch = _batch(obs, target, context, ["m"] * 4, sessions)
-        scores, deltas = run_headroom(fitter, batch, n_fit=[25], lags=[1, 3], sigmas=[0.5, 2.0],
+        scored = [True, False, True, False]
+        batch = _batch(obs, target, context, ["m"] * 4, sessions, scored)
+        scores, deltas = run_headroom(fitter, batch, n_fit=[25], lags=[1, 2, 3], sigmas=[0.5, 2.0],
                                       min_scored=50, seed=0)
-        b1 = scores[(scores["test"] == "B") & (scores["k"] == 1) & (scores["sigma"] == 0.5)]
-        pairs = dict(zip(b1["session_id"], b1["source_session_id"]))
-        self.assertEqual(pairs, {"m_2024-01-03": "m_2024-01-01", "m_2024-01-05": "m_2024-01-03",
-                                 "m_2024-01-07": "m_2024-01-05"})
-        b3 = scores[(scores["test"] == "B") & (scores["k"] == 3) & (scores["sigma"] == 0.5)]
-        self.assertEqual(dict(zip(b3["session_id"], b3["source_session_id"])),
-                         {"m_2024-01-07": "m_2024-01-01"})
+        self.assertEqual(set(scores["session_id"]), {"m_2024-01-03", "m_2024-01-07"})  # scored only
+
+        def pairs(test, k):
+            rows = scores[(scores["test"] == test) & (scores["k"] == k) & (scores["sigma"] == 0.5)]
+            return dict(zip(rows["session_id"], rows["source_session_id"]))
+
+        self.assertEqual(pairs("B", 1), {"m_2024-01-03": "m_2024-01-01", "m_2024-01-07": "m_2024-01-05"})
+        self.assertEqual(pairs("B", 2), {"m_2024-01-07": "m_2024-01-03"})
+        self.assertEqual(pairs("B", 3), {"m_2024-01-07": "m_2024-01-01"})
+        self.assertEqual(pairs("B_self", 0), {"m_2024-01-03": "m_2024-01-03", "m_2024-01-07": "m_2024-01-07"})
+        rand = pairs("B_random", 0)
+        self.assertTrue(all(k != v for k, v in rand.items()))
         other = scores[scores["test"] == "A_other"]
         self.assertTrue((other["session_id"] != other["source_session_id"]).all())
         a = scores[(scores["test"] == "A") & (scores["sigma"] == 0.5)].set_index("session_id")
         self.assertEqual(a.loc["m_2024-01-03", "n_scored"], 150 - 25)
-        # ll_zero is the δ = 0 sum over the same trials.
+        # ll_zero is the δ = 0 sum over the same trials (column 0 is m_2024-01-03).
         ll = np.asarray(trial_log_likelihoods(self.step, jnp.asarray(obs), jnp.asarray(target),
                                               jnp.asarray(context)))
         self.assertAlmostEqual(a.loc["m_2024-01-03", "ll_zero"], float(ll[25:150, 0].sum()), places=3)
         self.assertEqual(set(deltas["kind"]), {"A", "full", "half1", "half2"})
+        full = deltas[(deltas["kind"] == "full") & (deltas["sigma"] == 0.5)]
+        self.assertEqual(sorted(full["role"]), ["fit", "fit", "score", "score"])  # every session
+
+    def test_chunked_fit_equals_one_batch(self):
+        context = np.zeros((3, E), dtype=np.float32)
+        obs, target = _simulate(self.step, context, [80, 90, 70])
+        whole = DeltaFitter(self.step, n_steps=30, lr=0.05)
+        chunked = DeltaFitter(self.step, n_steps=30, lr=0.05, max_columns=2)
+        d1, _ = whole.fit(obs, target, context, target >= 0, sigma=0.5)
+        d2, _ = chunked.fit(obs, target, context, target >= 0, sigma=0.5)
+        np.testing.assert_allclose(d1, d2, atol=1e-5)
 
     def test_zero_delta_check_against_predictions(self):
         context = np.zeros((2, E), dtype=np.float32)

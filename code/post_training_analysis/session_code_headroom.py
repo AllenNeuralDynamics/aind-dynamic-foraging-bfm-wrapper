@@ -9,24 +9,30 @@ scored on trials it never saw, always against δ = 0 on the same trials:
   later label can reach the fit) and score the rest. ``A_other`` scores the same trials with the
   δ fitted on the first ``N`` trials of another scored session of the same mouse: if it helps as
   much, the gain is a mis-fitted subject code, not something about the session.
-* **B** — fit δ on all trials of a scored session and score the scored session ``L`` places later
-  in the mouse's scored-session order (``B``), or a random other scored session of the mouse
-  (``B_random``). The GRU restarts each session, so only δ carries anything across days.
+* **B** — fit δ on all trials of every session of the mouse (fit and scored roles) and score each
+  scored session with the δ of the session ``L`` places earlier in the mouse's own session order
+  (``B``; ``L = 1`` is the session just before, of either role), or of a random other session
+  of the mouse (``B_random``). The GRU restarts each session, so only δ carries anything across
+  sessions. ``B_self`` scores a session with its own δ: an in-sample ceiling, not a test.
 * **C** — fit δ on each half of a scored session (``half1``, ``half2``); the study compares their
   agreement within a session with their agreement across sessions of the mouse.
 
-δ is a MAP fit: summed negative log-likelihood of the fit trials + ‖δ‖² / (2σ²), Adam with a
-cosine-decayed step to convergence (the final gradient norm is recorded). Every σ of the grid is run (σ = multiplier × the spread of the held-out mice's
-subject codes); choosing σ (e.g. by cross-fitting over mice) is the study's job.
+δ is a MAP fit of ``z = δ / σ``: summed negative log-likelihood of the fit trials + ‖z‖² / 2, Adam
+with a cosine-decayed step (in units of σ, so the same at every σ). The final gradient norm with
+respect to z is recorded per fit, and the manifest summarizes it per kind and σ. Every σ of the
+grid is run (σ = multiplier × the spread of the held-out mice's subject codes); choosing σ
+(e.g. by cross-fitting over mice) is the study's job.
 
 Inputs: a finished source run (``--model-dir``) and a ``heldout_rescore`` output
-(``--rescore-dir``) holding the tuned held-out subject codes. Only the re-score's scored sessions
-are used. Before any fit the tool checks that its own forward pass with δ = 0 reproduces the
-re-score's per-trial predictions.
+(``--rescore-dir``) holding the tuned held-out subject codes. Every test scores only the
+re-score's scored sessions; test B also fits δ on the fit (tuned) sessions as sources. Before any
+fit the tool checks that its own forward pass with δ = 0 reproduces the re-score's per-trial
+predictions.
 
 Outputs in ``--output-dir``: ``scores.csv`` (one row per test, N or L, σ and scored session:
 trials scored, summed log-likelihood with δ and with δ = 0), ``deltas.csv`` (every fitted δ with
-its final gradient norm), ``manifest.json`` (inputs and their digests, grids, the δ = 0 check).
+its session's role and final gradient norm), ``manifest.json`` (inputs and their digests, grids,
+the δ = 0 check, convergence per kind and σ).
 
 Run from the wrapper's ``code/``::
 
@@ -52,7 +58,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class SessionBatch:
-    """Scored sessions as padded arrays (time first), with the model's own context per session."""
+    """Sessions as padded arrays (time first), with the model's own context per session."""
 
     subject_id: tuple[str, ...]
     session_id: tuple[str, ...]
@@ -60,10 +66,20 @@ class SessionBatch:
     target: np.ndarray  # [T, S] int, the response; -1 on padding
     context: np.ndarray  # [S, E] subject code + session offset, as the model computes it
     length: np.ndarray  # [S] number of real trials
+    scored: np.ndarray  # [S] bool, a scored session (else a fit session of the subject code)
 
     @property
     def n_sessions(self) -> int:
         return int(self.target.shape[1])
+
+    def subset(self, cols: Sequence[int]) -> "SessionBatch":
+        cols = list(cols)
+        return SessionBatch(
+            subject_id=tuple(self.subject_id[i] for i in cols),
+            session_id=tuple(self.session_id[i] for i in cols),
+            obs=self.obs[:, cols], target=self.target[:, cols], context=self.context[cols],
+            length=self.length[cols], scored=self.scored[cols],
+        )
 
 
 def _sha256_file(path: str | Path) -> str:
@@ -92,34 +108,36 @@ def trial_log_likelihoods(step: Any, obs: Any, target: Any, context: Any) -> Any
 
 
 class DeltaFitter:
-    """Compiled δ = 0 scoring and MAP δ fitting for one model; reuse it across calls.
+    """Compiled scoring and MAP δ fitting for one model; reuse it across calls.
 
-    Arrays are passed to the compiled functions as arguments, so one compilation serves every
-    call of the same shape (every σ of a grid).
+    δ = σ z is fitted through z, so the step size and the gradient check are in units of σ at
+    every σ. Arrays are passed to the compiled functions as arguments, so one compilation serves
+    every call of the same shape. Fits run over at most ``max_columns`` sessions at a time
+    (sessions are independent), to bound GPU memory.
     """
 
-    def __init__(self, step: Any, *, n_steps: int, lr: float) -> None:
+    def __init__(self, step: Any, *, n_steps: int, lr: float, max_columns: int = 2500) -> None:
         import jax
         import jax.numpy as jnp
         import optax
 
         self.n_steps = int(n_steps)
-        # Cosine decay to 1% of lr: a fixed Adam step keeps hopping around the optimum by about
-        # lr, which matters when the prior is strong.
+        self.max_columns = int(max_columns)
+        # Cosine decay to 1% of lr: a fixed Adam step keeps hopping around the optimum by about lr.
         optimizer = optax.adam(optax.cosine_decay_schedule(lr, self.n_steps, alpha=0.01))
 
-        def loss(delta, obs, target, context, mask, inv_two_var):
-            ll = trial_log_likelihoods(step, obs, target, context + delta)
-            per_session = -jnp.sum(ll * mask, axis=0) + inv_two_var * jnp.sum(delta**2, axis=-1)
+        def loss(z, obs, target, context, mask, sigma):
+            ll = trial_log_likelihoods(step, obs, target, context + sigma * z)
+            per_session = -jnp.sum(ll * mask, axis=0) + 0.5 * jnp.sum(z**2, axis=-1)
             return jnp.sum(per_session)
 
         grad = jax.grad(loss)
 
-        def update(delta, opt_state, obs, target, context, mask, inv_two_var):
+        def update(z, opt_state, obs, target, context, mask, sigma):
             updates, opt_state = optimizer.update(
-                grad(delta, obs, target, context, mask, inv_two_var), opt_state, delta
+                grad(z, obs, target, context, mask, sigma), opt_state, z
             )
-            return optax.apply_updates(delta, updates), opt_state
+            return optax.apply_updates(z, updates), opt_state
 
         def session_ll(obs, target, context, mask):
             ll = trial_log_likelihoods(step, obs, target, context)
@@ -130,12 +148,7 @@ class DeltaFitter:
         self._grad = jax.jit(grad)
         self._session_ll = jax.jit(session_ll)
 
-    def fit(self, obs, target, context, fit_mask, *, sigma: float) -> tuple[np.ndarray, np.ndarray]:
-        """MAP δ per session: Σ_t∈fit −log p + ‖δ‖² / (2σ²), Adam (cosine-decayed) from δ = 0.
-
-        Sessions are independent (δ_s touches only session s), so all are fitted in one batch.
-        Returns δ [S, E] and the final gradient norm per session (a convergence check).
-        """
+    def _fit_chunk(self, obs, target, context, fit_mask, sigma):
         import jax.numpy as jnp
 
         args = (
@@ -143,14 +156,30 @@ class DeltaFitter:
             jnp.asarray(target),
             jnp.asarray(context, dtype=jnp.float32),
             jnp.asarray(fit_mask, dtype=jnp.float32),
-            jnp.float32(0.0 if not np.isfinite(sigma) else 1.0 / (2.0 * float(sigma) ** 2)),
+            jnp.float32(sigma),
         )
-        delta = jnp.zeros_like(args[2])
-        opt_state = self._init(delta)
+        z = jnp.zeros_like(args[2])
+        opt_state = self._init(z)
         for _ in range(self.n_steps):
-            delta, opt_state = self._update(delta, opt_state, *args)
-        grad_norm = jnp.linalg.norm(self._grad(delta, *args), axis=-1)
-        return np.asarray(delta), np.asarray(grad_norm)
+            z, opt_state = self._update(z, opt_state, *args)
+        grad_norm = jnp.linalg.norm(self._grad(z, *args), axis=-1)
+        return float(sigma) * np.asarray(z), np.asarray(grad_norm)
+
+    def fit(self, obs, target, context, fit_mask, *, sigma: float) -> tuple[np.ndarray, np.ndarray]:
+        """MAP δ per session: Σ_t∈fit −log p + ‖δ / σ‖² / 2, fitted as z = δ / σ from 0.
+
+        Returns δ [S, E] and the final gradient norm with respect to z per session.
+        """
+        if not np.isfinite(sigma) or sigma <= 0:
+            raise ValueError(f"sigma must be finite and positive, got {sigma}.")
+        n = np.asarray(target).shape[1]
+        deltas, norms = [], []
+        for lo in range(0, n, self.max_columns):
+            cols = slice(lo, min(n, lo + self.max_columns))
+            d, g = self._fit_chunk(obs[:, cols], target[:, cols], context[cols], fit_mask[:, cols], sigma)
+            deltas.append(d)
+            norms.append(g)
+        return np.concatenate(deltas), np.concatenate(norms)
 
     def session_ll(self, batch: "SessionBatch", delta: np.ndarray, score_mask: np.ndarray) -> np.ndarray:
         """Σ log p over the ``score_mask`` trials of each session, with context + δ. [S]"""
@@ -167,8 +196,8 @@ class DeltaFitter:
 # ── Data ─────────────────────────────────────────────────────────────────────────────────────
 
 
-def scored_session_batch(tuned: Any) -> SessionBatch:
-    """The re-score's scored sessions from a ``heldout_rescore.TunedHeldoutModel``."""
+def session_batch(tuned: Any) -> SessionBatch:
+    """The re-score's fit and scored sessions from a ``heldout_rescore.TunedHeldoutModel``."""
     from post_training_analysis.gru_step import split_inputs, subject_context
 
     bundle = tuned.bundle
@@ -187,8 +216,9 @@ def scored_session_batch(tuned: Any) -> SessionBatch:
     if not np.array_equal(counts.loc[column_sessions].to_numpy(), valid):
         raise ValueError("Trial counts per session do not match the dataset columns.")
     scored_ids = {str(s) for s in bundle.metadata.get("eval_session_ids") or []}
-    columns = [i for i, s in enumerate(column_sessions) if s in scored_ids]
-    if not columns:
+    fit_ids = {str(s) for s in bundle.metadata.get("train_session_ids") or []}
+    columns = [i for i, s in enumerate(column_sessions) if s in scored_ids or s in fit_ids]
+    if not any(column_sessions[i] in scored_ids for i in columns):
         raise ValueError("No scored sessions in the re-score bundle.")
     session_conditioning = str(tuned.architecture.get("session_encoding_type", "none")).lower() != "none"
     subj, sess, obs = split_inputs(xs[:, columns], session_conditioning=session_conditioning)
@@ -209,6 +239,7 @@ def scored_session_batch(tuned: Any) -> SessionBatch:
         target=np.asarray(ys[:, columns, 0], dtype=int),
         context=np.asarray(context, dtype=np.float32),
         length=valid[columns].astype(int),
+        scored=np.asarray([column_sessions[i] in scored_ids for i in columns]),
     )
 
 
@@ -243,8 +274,8 @@ def check_zero_delta(step: Any, batch: SessionBatch, trial_predictions: pd.DataF
 # ── Tests ────────────────────────────────────────────────────────────────────────────────────
 
 
-def _scored_order(batch: SessionBatch) -> dict[str, list[int]]:
-    """Each mouse's scored-session columns in session order."""
+def _mouse_order(batch: SessionBatch) -> dict[str, list[int]]:
+    """Each mouse's session columns in session order."""
     order: dict[str, list[int]] = {}
     for s in sorted(range(batch.n_sessions), key=lambda i: batch.session_id[i]):
         order.setdefault(batch.subject_id[s], []).append(s)
@@ -268,91 +299,100 @@ def run_headroom(
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Run tests A, B and C for every σ. Returns (scores, deltas)."""
     rng = np.random.default_rng(seed)
-    T, S = batch.target.shape
+    scored_cols = np.flatnonzero(batch.scored)
+    sb = batch.subset(scored_cols)  # scored sessions only: A, C and every scored target
+    T, S = sb.target.shape
     t_index = np.arange(T)[:, None]
-    real = batch.target >= 0
-    order = _scored_order(batch)
+    real_s = sb.target >= 0
+    order_scored = _mouse_order(sb)
+    order_all = _mouse_order(batch)
+    position = {c: (m, i) for m, cols in order_all.items() for i, c in enumerate(cols)}
     score_rows: list[dict[str, Any]] = []
     delta_rows: list[dict[str, Any]] = []
 
-    def record_deltas(kind: str, k: int, sigma: float, cols: Sequence[int], delta, grad_norm):
+    def record_deltas(kind: str, k: int, sigma: float, b: SessionBatch, cols, delta, grad_norm):
         for j, s in enumerate(cols):
-            row = {"kind": kind, "k": k, "sigma": sigma, "subject_id": batch.subject_id[s],
-                   "session_id": batch.session_id[s], "grad_norm": float(grad_norm[j])}
+            row = {"kind": kind, "k": k, "sigma": sigma, "subject_id": b.subject_id[s],
+                   "session_id": b.session_id[s], "role": "score" if b.scored[s] else "fit",
+                   "grad_norm": float(grad_norm[j])}
             row.update({f"delta_{d + 1}": float(v) for d, v in enumerate(delta[j])})
             delta_rows.append(row)
 
     def record_scores(test, k, sigma, targets, sources, ll_with, ll_zero, n_scored):
+        """``targets`` index ``sb``; ``sources`` are session ids (or None)."""
         for s, src, a, b, n in zip(targets, sources, ll_with, ll_zero, n_scored):
             score_rows.append({"test": test, "k": k, "sigma": sigma,
-                               "subject_id": batch.subject_id[s], "session_id": batch.session_id[s],
-                               "source_session_id": None if src is None else batch.session_id[src],
-                               "n_scored": int(n), "ll_delta": float(a), "ll_zero": float(b)})
+                               "subject_id": sb.subject_id[s], "session_id": sb.session_id[s],
+                               "source_session_id": src, "n_scored": int(n),
+                               "ll_delta": float(a), "ll_zero": float(b)})
 
-    # Pairing for the A_other and B_random controls, fixed once so every σ uses the same pairs.
-    other_of = {s: _other_session(rng, order[batch.subject_id[s]], s) for s in range(S)}
+    # Pairings for the controls, fixed once so every σ uses the same pairs.
+    other_scored = {s: _other_session(rng, order_scored[sb.subject_id[s]], s) for s in range(S)}
+    random_source = {
+        j: _other_session(rng, order_all[batch.subject_id[c]], c) for j, c in enumerate(scored_cols)
+    }
 
     for sigma in sigmas:
-        # A: fit on the first N trials (sequence cut at N), score the rest.
+        # A: fit on the first N trials of a scored session (sequence cut at N), score the rest.
         for n in n_fit:
-            eligible = [s for s in range(S) if batch.length[s] >= n + min_scored]
+            eligible = [s for s in range(S) if sb.length[s] >= n + min_scored]
             if not eligible:
                 continue
             cols = np.asarray(eligible)
-            delta_a, gn = fitter.fit(batch.obs[:n, cols], batch.target[:n, cols],
-                                     batch.context[cols], np.ones((n, len(cols))), sigma=sigma)
-            record_deltas("A", n, sigma, cols, delta_a, gn)
-            delta_by_col = np.zeros_like(batch.context)
+            delta_a, gn = fitter.fit(sb.obs[:n, cols], sb.target[:n, cols], sb.context[cols],
+                                     np.ones((n, len(cols))), sigma=sigma)
+            record_deltas("A", n, sigma, sb, cols, delta_a, gn)
+            delta_by_col = np.zeros_like(sb.context)
             delta_by_col[cols] = delta_a
-            score_mask = real & (t_index >= n)
-            ll_with = fitter.session_ll(batch, delta_by_col, score_mask)
-            ll_zero = fitter.session_ll(batch, np.zeros_like(delta_by_col), score_mask)
+            score_mask = real_s & (t_index >= n)
+            ll_with = fitter.session_ll(sb, delta_by_col, score_mask)
+            ll_zero = fitter.session_ll(sb, np.zeros_like(delta_by_col), score_mask)
             n_scored = score_mask.sum(axis=0)
             record_scores("A", n, sigma, cols, [None] * len(cols), ll_with[cols], ll_zero[cols], n_scored[cols])
-            # A_other: the δ of another eligible scored session of the same mouse.
             eligible_set = set(eligible)
-            pairs = [(s, other_of[s]) for s in eligible if other_of[s] in eligible_set]
+            pairs = [(s, other_scored[s]) for s in eligible if other_scored[s] in eligible_set]
             if pairs:
-                swapped = np.zeros_like(batch.context)
+                swapped = np.zeros_like(sb.context)
                 for s, o in pairs:
                     swapped[s] = delta_by_col[o]
-                ll_other = fitter.session_ll(batch, swapped, score_mask)
+                ll_other = fitter.session_ll(sb, swapped, score_mask)
                 tgt = [s for s, _ in pairs]
-                record_scores("A_other", n, sigma, tgt, [o for _, o in pairs],
+                record_scores("A_other", n, sigma, tgt, [sb.session_id[o] for _, o in pairs],
                               ll_other[tgt], ll_zero[tgt], n_scored[tgt])
 
-        # Full-session δ, the source for B.
-        all_cols = np.arange(S)
-        delta_full, gn = fitter.fit(batch.obs, batch.target, batch.context, real, sigma=sigma)
-        record_deltas("full", 0, sigma, all_cols, delta_full, gn)
-        ll_zero_all = fitter.session_ll(batch, np.zeros_like(delta_full), real)
-        n_all = real.sum(axis=0)
-        for lag in lags:
-            pairs = [(cols_m[i], cols_m[i - lag]) for cols_m in order.values()
-                     for i in range(lag, len(cols_m))]
-            if not pairs:
-                continue
-            moved = np.zeros_like(delta_full)
-            for s, src in pairs:
-                moved[s] = delta_full[src]
-            ll_with = fitter.session_ll(batch, moved, real)
-            tgt = [s for s, _ in pairs]
-            record_scores("B", lag, sigma, tgt, [src for _, src in pairs],
-                          ll_with[tgt], ll_zero_all[tgt], n_all[tgt])
-        pairs = [(s, other_of[s]) for s in range(S) if other_of[s] is not None]
-        moved = np.zeros_like(delta_full)
-        for s, src in pairs:
-            moved[s] = delta_full[src]
-        ll_with = fitter.session_ll(batch, moved, real)
-        tgt = [s for s, _ in pairs]
-        record_scores("B_random", 0, sigma, tgt, [src for _, src in pairs],
-                      ll_with[tgt], ll_zero_all[tgt], n_all[tgt])
+        # Full-session δ of every session (fit and scored roles), the sources for B.
+        delta_full, gn = fitter.fit(batch.obs, batch.target, batch.context, batch.target >= 0, sigma=sigma)
+        record_deltas("full", 0, sigma, batch, range(batch.n_sessions), delta_full, gn)
+        ll_zero_all = fitter.session_ll(sb, np.zeros_like(sb.context), real_s)
+        n_all = real_s.sum(axis=0)
 
-        # C: each half of every session.
-        half = (batch.length // 2)[None, :]
-        for kind, mask in (("half1", real & (t_index < half)), ("half2", real & (t_index >= half))):
-            delta_h, gn = fitter.fit(batch.obs, batch.target, batch.context, mask, sigma=sigma)
-            record_deltas(kind, 0, sigma, all_cols, delta_h, gn)
+        def score_with_sources(test, k, source_of):
+            moved = np.zeros_like(sb.context)
+            tgt, src_ids = [], []
+            for j, src in source_of.items():
+                if src is None:
+                    continue
+                moved[j] = delta_full[src]
+                tgt.append(j)
+                src_ids.append(batch.session_id[src])
+            if tgt:
+                ll_with = fitter.session_ll(sb, moved, real_s)
+                record_scores(test, k, sigma, tgt, src_ids, ll_with[tgt], ll_zero_all[tgt], n_all[tgt])
+
+        for lag in lags:
+            source_of = {}
+            for j, c in enumerate(scored_cols):
+                mouse, i = position[c]
+                source_of[j] = order_all[mouse][i - lag] if i - lag >= 0 else None
+            score_with_sources("B", lag, source_of)
+        score_with_sources("B_random", 0, random_source)
+        score_with_sources("B_self", 0, {j: int(c) for j, c in enumerate(scored_cols)})
+
+        # C: each half of every scored session.
+        half = (sb.length // 2)[None, :]
+        for kind, mask in (("half1", real_s & (t_index < half)), ("half2", real_s & (t_index >= half))):
+            delta_h, gn = fitter.fit(sb.obs, sb.target, sb.context, mask, sigma=sigma)
+            record_deltas(kind, 0, sigma, sb, range(S), delta_h, gn)
         logger.info("sigma %.4g done: %d score rows, %d deltas", sigma, len(score_rows), len(delta_rows))
 
     return pd.DataFrame(score_rows), pd.DataFrame(delta_rows)
@@ -375,15 +415,18 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--rescore-dir", required=True, help="heldout_rescore output for that run.")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--n-fit", default="25,50,100,200", help="Test A: fit-prefix lengths.")
-    parser.add_argument("--lags", default="1,3,5", help="Test B: lags in scored-session order.")
-    parser.add_argument("--sigma-multipliers", default="0.1,0.3,1,3,10",
+    parser.add_argument("--lags", default="1,2,3,6,10",
+                        help="Test B: lags in the mouse's own session order (either role).")
+    parser.add_argument("--sigma-multipliers", default="0.03,0.05,0.1,0.15,0.2,0.3,0.5,1,3",
                         help="σ grid, in units of the held-out subject codes' spread.")
     parser.add_argument("--n-steps", type=int, default=300)
-    parser.add_argument("--lr-multiplier", type=float, default=0.5,
-                        help="Adam's first step size, in units of the subject codes' spread.")
+    parser.add_argument("--lr", type=float, default=0.05, help="Adam's first step, in units of σ.")
+    parser.add_argument("--max-columns", type=int, default=2500, help="Sessions per fit chunk.")
+    parser.add_argument("--converged-grad-norm", type=float, default=0.01,
+                        help="Manifest: a fit counts as converged below this gradient norm (z units).")
     parser.add_argument("--min-scored", type=int, default=50, help="Test A: least trials left to score.")
     parser.add_argument("--seed", type=int, default=0, help="Pairs for the A_other / B_random controls.")
-    parser.add_argument("--max-sessions", type=int, default=None, help="Smoke runs: first K scored sessions.")
+    parser.add_argument("--max-sessions", type=int, default=None, help="Smoke runs: first K sessions.")
     parser.add_argument("--zero-delta-tolerance", type=float, default=1e-3)
     return parser
 
@@ -405,15 +448,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     rescore_dir = Path(args.rescore_dir).expanduser()
 
     tuned = rebuild_tuned_heldout_model(args.model_dir, rescore_dir)
-    batch = scored_session_batch(tuned)
+    batch = session_batch(tuned)
     if args.max_sessions is not None:
-        keep = list(range(min(int(args.max_sessions), batch.n_sessions)))
-        batch = SessionBatch(
-            subject_id=tuple(batch.subject_id[i] for i in keep),
-            session_id=tuple(batch.session_id[i] for i in keep),
-            obs=batch.obs[:, keep], target=batch.target[:, keep],
-            context=batch.context[keep], length=batch.length[keep],
-        )
+        batch = batch.subset(range(min(int(args.max_sessions), batch.n_sessions)))
     step = GruStep.from_params(tuned.params)
 
     predictions = pd.read_csv(rescore_dir / "trial_predictions.csv.gz")
@@ -426,9 +463,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     codes = embeddings[[c for c in embeddings.columns if c.startswith("emb_")]].to_numpy()
     spread = float(np.sqrt(np.mean(np.var(codes, axis=0))))
     sigmas = [m * spread for m in _floats(args.sigma_multipliers)]
-    lr = args.lr_multiplier * spread  # a step on the scale of the codes, not a fixed number
-
-    fitter = DeltaFitter(step, n_steps=args.n_steps, lr=lr)
+    fitter = DeltaFitter(step, n_steps=args.n_steps, lr=args.lr, max_columns=args.max_columns)
     scores, deltas = run_headroom(
         fitter, batch, n_fit=_ints(args.n_fit), lags=_ints(args.lags), sigmas=sigmas,
         min_scored=args.min_scored, seed=args.seed,
@@ -445,6 +480,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "subject_embeddings_sha256": _sha256_file(rescore_dir / "subject_embeddings.csv"),
         "session_lambda": tuned.session_lambda,
         "n_sessions": batch.n_sessions,
+        "n_scored_sessions": int(batch.scored.sum()),
         "n_subjects": len(set(batch.subject_id)),
         "zero_delta_max_abs_log_p_difference": worst,
         "subject_code_spread": spread,
@@ -453,12 +489,18 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "n_fit": _ints(args.n_fit),
         "lags": _ints(args.lags),
         "n_steps": args.n_steps,
-        "lr_multiplier": args.lr_multiplier,
-        "lr": lr,
+        "lr_sigma_units": args.lr,
+        "max_columns": args.max_columns,
         "min_scored": args.min_scored,
         "seed": args.seed,
         "max_sessions": args.max_sessions,
-        "max_final_grad_norm": float(deltas["grad_norm"].max()) if len(deltas) else None,
+        "converged_grad_norm": args.converged_grad_norm,
+        "convergence": [
+            {"kind": kind, "sigma": float(sigma), "n_fits": int(len(g)),
+             "max_grad_norm": float(g["grad_norm"].max()),
+             "n_not_converged": int((g["grad_norm"] >= args.converged_grad_norm).sum())}
+            for (kind, sigma), g in deltas.groupby(["kind", "sigma"])
+        ],
         "outputs": {name: _sha256_file(out / name) for name in ("scores.csv", "deltas.csv")},
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
