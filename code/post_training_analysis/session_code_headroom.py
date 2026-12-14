@@ -175,6 +175,10 @@ def scored_session_batch(tuned: Any) -> SessionBatch:
     data = bundle.extras["dataset"].get_all()
     xs, ys = np.asarray(data["xs"]), np.asarray(data["ys"])
     raw = bundle.raw
+    # As ``evaluation.gru_evaluation.add_gru_model_results``: an "exclude" model has no column
+    # rows for ignored trials.
+    if str(bundle.metadata.get("ignore_policy", "exclude")) == "exclude" and "animal_response" in raw.columns:
+        raw = raw[raw["animal_response"] != 2]
     column_sessions = list(dict.fromkeys(raw["ses_idx"].astype(str).tolist()))
     if len(column_sessions) != xs.shape[1]:
         raise ValueError(f"{len(column_sessions)} sessions in the raw table, {xs.shape[1]} columns.")
