@@ -51,6 +51,11 @@ ONEHOT_CHOICE_FEATURES: Mapping[str, str] = {
 
 logger = logging.getLogger(__name__)
 
+# The session-day number k that ``utils.load_mice_database`` derives from the session table
+# (its ``SESSION_NUMBER_COL``; that module is imported lazily here). When the raw trials carry
+# it, the multisubject bundle stores k per session in the session context and metadata.
+SESSION_NUMBER_COL = "session_number"
+
 
 def resolve_choice_coding(value: object) -> str:
     """Validate a ``data.choice_coding`` value; ``None`` means "scalar"."""
@@ -154,6 +159,8 @@ def _normalize_snapshot_cols_to_retain(
             snapshot_cols_to_retain.append(required_column)
     if "curriculum_name" not in snapshot_cols_to_retain:
         snapshot_cols_to_retain.append("curriculum_name")
+    if SESSION_NUMBER_COL not in snapshot_cols_to_retain:
+        snapshot_cols_to_retain.append(SESSION_NUMBER_COL)
     return snapshot_cols_to_retain
 
 
@@ -499,6 +506,17 @@ def _build_multisubject_bundle(
             str(session_id): int(index)
             for index, session_id in enumerate(session_ids, start=1)
         }
+        session_numbers = None
+        if SESSION_NUMBER_COL in subject_df.columns:
+            # One k per session, ordered like session_ids; it goes to the session context
+            # and metadata only, so the raw table keeps its usual columns.
+            session_number_by_session_id = subject_df.groupby("ses_idx", sort=False)[
+                SESSION_NUMBER_COL
+            ].first()
+            session_numbers = [
+                int(session_number_by_session_id[session_id]) for session_id in session_ids
+            ]
+            subject_df = subject_df.drop(columns=SESSION_NUMBER_COL)
         trial_split_spec = None
         if session_split_by_subject is None and trial_split_by_subject is None:
             try:
@@ -642,6 +660,7 @@ def _build_multisubject_bundle(
                 "train_session_ids": train_session_ids,
                 "eval_session_ids": eval_session_ids,
                 "session_index_by_session_id": session_index_by_session_id,
+                "session_numbers": session_numbers,
                 "trial_split_spec": trial_split_spec,
             }
         )
@@ -663,6 +682,7 @@ def _build_multisubject_bundle(
     train_session_ids: list = []
     eval_session_ids: list = []
     session_max_index_by_subject_index: list[int] = []
+    session_number_by_subject_index: list[list[int]] = []
     session_context_rows: list[dict[str, object]] = []
 
     for item in prepared_subjects:
@@ -675,16 +695,18 @@ def _build_multisubject_bundle(
             for session_id, session_index in dict(item["session_index_by_session_id"]).items()
         }
         session_max_index_by_subject_index.append(int(len(session_index_by_session_id)))
-        session_context_rows.append(
-            {
-                "subject_id": normalize_subject_id(subject_id),
-                "subject_index": int(subject_index),
-                "ordered_session_ids": [str(session_id) for session_id in item["full_session_ids"]],
-                "ordered_source_session_ids": [
-                    str(session_id) for session_id in item["source_session_ids"]
-                ],
-            }
-        )
+        session_context_row = {
+            "subject_id": normalize_subject_id(subject_id),
+            "subject_index": int(subject_index),
+            "ordered_session_ids": [str(session_id) for session_id in item["full_session_ids"]],
+            "ordered_source_session_ids": [
+                str(session_id) for session_id in item["source_session_ids"]
+            ],
+        }
+        if item["session_numbers"] is not None:
+            session_context_row["ordered_session_numbers"] = list(item["session_numbers"])
+            session_number_by_subject_index.append(list(item["session_numbers"]))
+        session_context_rows.append(session_context_row)
 
         dataset = _create_disrnn_dataset(
             subject_df,
@@ -811,6 +833,8 @@ def _build_multisubject_bundle(
     raw_df["ses_idx"] = raw_df["ses_idx"].astype(str)
 
     metadata_dict = dict(metadata)
+    if len(session_number_by_subject_index) == len(prepared_subjects):
+        metadata_dict["session_number_by_subject_index"] = session_number_by_subject_index
     subject_curricula = {}
     if "curriculum_name" in raw_df.columns:
         for subject_id, subject_rows in raw_df.groupby("subject_id", sort=False):

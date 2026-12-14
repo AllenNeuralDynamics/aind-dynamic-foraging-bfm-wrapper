@@ -237,6 +237,32 @@ class TestLoadMiceFromDatabase(unittest.TestCase):
         # Direct selection scopes the session read to those subjects.
         self.assertEqual(set(captured["subjects"]), {"c00", "c01"})
 
+    def test_session_number_ranks_every_session_date_of_the_mouse(self):
+        # k ranks ALL of the mouse's dates: other tasks and non-mature stages count, two
+        # sessions on one day share k, and k is not the position among the returned sessions.
+        sessions = pd.DataFrame(
+            [
+                ("m_2024-01-01_1", "2024-01-01", "Other Task", "STAGE_1"),
+                ("m_2024-01-02_1", "2024-01-02", "Coupled Baiting", "STAGE_FINAL"),
+                ("m_2024-01-02_2", "2024-01-02", "Coupled Baiting", "STAGE_FINAL"),
+                ("m_2024-01-05_1", "2024-01-05", "Coupled Baiting", "STAGE_2"),
+                ("m_2024-01-09_1", "2024-01-09", "Coupled Baiting", "STAGE_FINAL"),
+            ],
+            columns=["_session_id", "session_date", "task", "current_stage_actual"],
+        ).assign(subject_id="m", curriculum_name=lambda df: df["task"])
+        sel, fetch = self._patches(sessions=sessions)
+        with sel, fetch:
+            df, _ = load_mice_from_database(
+                subject_ids=["m"],
+                mature_only=True,
+                cols_to_retain=[*DEFAULT_COLS, load_mice_database.SESSION_NUMBER_COL],
+            )
+        k_by_session = df.groupby("ses_idx")["session_number"].first().to_dict()
+        self.assertEqual(
+            k_by_session,
+            {"m_2024-01-02_1": 2, "m_2024-01-02_2": 2, "m_2024-01-09_1": 4},
+        )
+
     def test_invalid_split_raises(self):
         with self.assertRaises(ValueError):
             load_mice_from_database(split="bogus")

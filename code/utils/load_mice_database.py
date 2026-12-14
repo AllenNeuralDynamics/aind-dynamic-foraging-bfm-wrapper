@@ -82,6 +82,12 @@ DEFAULT_COLS: List[str] = [
     "curriculum_name",
 ]
 
+# Session-level column derived here, not read from the database: the session-day number k,
+# the dense rank of the session's date among ALL of the mouse's session dates in the session
+# table (every task and stage), 1-based. Two sessions on one day share k. Returned only when
+# listed in ``cols_to_retain``; the GRU's ``log_session_number`` session clock reads it.
+SESSION_NUMBER_COL = "session_number"
+
 # Session-metadata columns to carry from the session table onto every trial row.
 # ``task`` drives selection; ``current_stage_actual`` drives the mature-only trial
 # filter; ``curriculum_name`` is kept for backwards-compatible cols_to_retain.
@@ -98,6 +104,7 @@ _NON_TRIAL_COLS = frozenset(
         "_session_id",
         "session_date",
         "trial",
+        SESSION_NUMBER_COL,
         *_SESSION_METADATA_COLS,
     }
 )
@@ -411,6 +418,11 @@ def load_mice_from_database(
         logger.warning("Session selection returned no rows.")
         return pd.DataFrame(columns=list(cols_to_retain)), selected_ids
     df_session["subject_id"] = df_session["subject_id"].astype(str)
+    if SESSION_NUMBER_COL in cols_to_retain:
+        # Ranked before any filter, so k counts every session the mouse ever had.
+        df_session[SESSION_NUMBER_COL] = (
+            df_session.groupby("subject_id")["session_date"].rank(method="dense").astype(int)
+        )
 
     # Restrict to the selected subjects; mature_only filters the returned trials.
     selected_set = {str(subject_id) for subject_id in selected_ids}
