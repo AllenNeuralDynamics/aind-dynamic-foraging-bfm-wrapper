@@ -7,6 +7,7 @@ import jax.numpy as jnp
 from models.session_conditioning import (
     build_session_feat,
     compute_session_delta as compute_session_delta_perturbation,
+    pad_session_number_table,
     resolve_session_conditioning_config,
 )
 from models.subject_embedding_initialization import make_subject_embedding_initializer
@@ -30,6 +31,7 @@ class MultisubjectGru(hk.RNNCore):
         session_delta_hidden_size: int = 16,
         session_curriculum_lambda: float = 1.0,
         session_max_index_by_subject_index: Sequence[int] | None = None,
+        session_number_by_subject_index: Sequence[Sequence[int]] | None = None,
         name: str = "multisubject_gru",
     ) -> None:
         super().__init__(name=name)
@@ -52,6 +54,7 @@ class MultisubjectGru(hk.RNNCore):
             session_max_index_by_subject_index=session_max_index_by_subject_index,
             max_n_subjects=self._max_n_subjects,
             context="Multisubject GRU",
+            session_number_by_subject_index=session_number_by_subject_index,
         )
         self._session_conditioning_enabled = bool(session_cfg["enabled"])
         self._session_encoding_type = str(session_cfg["session_encoding_type"])
@@ -62,6 +65,11 @@ class MultisubjectGru(hk.RNNCore):
         self._session_curriculum_lambda = session_curriculum_lambda
         self._session_max_index_by_subject_index = tuple(
             int(value) for value in session_cfg["session_max_index_by_subject_index"]
+        )
+        self._session_number_table = (
+            pad_session_number_table(session_cfg["session_number_by_subject_index"])
+            if self._session_encoding_type == "log_session_number"
+            else None
         )
         self._gru = hk.GRU(self._hidden_size, name="gru")
         self._readout = hk.Linear(output_size=self._output_size, name="readout")
@@ -105,6 +113,11 @@ class MultisubjectGru(hk.RNNCore):
             ),
             encoding_type=self._session_encoding_type,
             fourier_k=self._session_fourier_k,
+            session_number_by_subject=(
+                None
+                if self._session_number_table is None
+                else jnp.asarray(self._session_number_table, dtype=jnp.int32)
+            ),
         )
         return compute_session_delta_perturbation(
             subject_emb=subject_embeddings,
@@ -175,6 +188,7 @@ def make_gru_network(
     session_delta_hidden_size: int = 16,
     session_curriculum_lambda: float = 1.0,
     session_max_index_by_subject_index: Sequence[int] | None = None,
+    session_number_by_subject_index: Sequence[Sequence[int]] | None = None,
 ) -> Callable[..., hk.RNNCore]:
     """Build the single-layer GRU used by the upstream training notebook."""
     if int(hidden_size) <= 0:
@@ -206,6 +220,7 @@ def make_gru_network(
             session_max_index_by_subject_index=session_max_index_by_subject_index,
             max_n_subjects=max_n_subjects,
             context="GRU network factory",
+            session_number_by_subject_index=session_number_by_subject_index,
         )
     else:
         session_cfg = resolve_session_conditioning_config(
@@ -218,6 +233,7 @@ def make_gru_network(
             session_max_index_by_subject_index=session_max_index_by_subject_index,
             max_n_subjects=max_n_subjects,
             context="GRU network factory",
+            session_number_by_subject_index=session_number_by_subject_index,
         )
 
     def _make_network(
@@ -245,6 +261,7 @@ def make_gru_network(
                     int(value)
                     for value in session_cfg["session_max_index_by_subject_index"]
                 ),
+                session_number_by_subject_index=session_cfg["session_number_by_subject_index"],
             )
         return hk.DeepRNN(
             [

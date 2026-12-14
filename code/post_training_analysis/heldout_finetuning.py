@@ -48,6 +48,7 @@ from utils.multisubject import (
     extract_subject_embeddings_from_params,
     load_session_context_map,
     load_subject_index_map,
+    session_number_by_subject_index_from_session_context,
 )
 from utils.session_regularized_training import train_network_with_session_regularization
 from utils.split_digest import bundle_split_digests, record_split_digests
@@ -492,8 +493,16 @@ def _load_heldout_snapshot_selection(
     *,
     heldout_selector: Mapping[str, Any],
 ) -> tuple[pd.DataFrame, list[Any]]:
-    from utils.load_mice_database import load_mice_from_database
+    from utils.load_mice_database import (
+        DEFAULT_COLS,
+        SESSION_NUMBER_COL,
+        load_mice_from_database,
+    )
 
+    # The session number k rides along so a log_session_number model gets its clock.
+    cols_to_retain = list(heldout_selector.get("cols_to_retain") or DEFAULT_COLS)
+    if SESSION_NUMBER_COL not in cols_to_retain:
+        cols_to_retain.append(SESSION_NUMBER_COL)
     df, subject_ids = load_mice_from_database(
         split="heldout",
         subject_ids=heldout_selector.get("test_subject_ids"),
@@ -501,7 +510,7 @@ def _load_heldout_snapshot_selection(
         min_sessions=int(heldout_selector.get("min_sessions", 10)),
         heldout_every_n=int(heldout_selector.get("heldout_every_n", 5)),
         mature_only=bool(heldout_selector.get("mature_only", True)),
-        cols_to_retain=heldout_selector.get("cols_to_retain"),
+        cols_to_retain=cols_to_retain,
         snapshot=heldout_selector.get("snapshot"),
     )
     if len(df) == 0:
@@ -680,9 +689,17 @@ def _build_extended_session_metadata(
     total_subject_count: int,
     local_bundle: DatasetBundle,
     local_to_global_subject_index: Mapping[int, int],
-) -> tuple[dict[str, Any] | None, list[int]]:
+) -> tuple[dict[str, Any] | None, list[int], list[list[int]] | None]:
+    """Extend the source run's session context with the held-out rows.
+
+    Returns the context, the session max per subject index and, when every row carries
+    ``ordered_session_numbers``, the session-number table (else None). The held-out rows carry
+    their session numbers only when every source row does, so a source map saved before the
+    session numbers existed is extended exactly as before.
+    """
     source_session_context = None
     session_max_index_by_subject_index = [0] * int(total_subject_count)
+    carry_session_numbers = False
     if source_run.session_context_map_path:
         source_session_context = load_session_context_map(source_run.session_context_map_path)
         for row in source_session_context.get("per_subject", []):
@@ -690,6 +707,10 @@ def _build_extended_session_metadata(
             session_max_index_by_subject_index[subject_index] = int(
                 len(row.get("ordered_session_ids") or [])
             )
+        carry_session_numbers = all(
+            "ordered_session_numbers" in row
+            for row in source_session_context.get("per_subject", [])
+        )
 
     local_session_context = _normalize_mapping(local_bundle.metadata.get("session_context"))
     appended_rows: list[dict[str, Any]] = []
@@ -697,21 +718,24 @@ def _build_extended_session_metadata(
         local_subject_index = int(row["subject_index"])
         global_subject_index = int(local_to_global_subject_index[local_subject_index])
         ordered_session_ids = [str(value) for value in row.get("ordered_session_ids") or []]
-        appended_rows.append(
-            {
-                "subject_id": row.get("subject_id"),
-                "subject_index": global_subject_index,
-                "ordered_session_ids": ordered_session_ids,
-                "ordered_source_session_ids": [
-                    str(value)
-                    for value in (
-                        row.get("ordered_source_session_ids")
-                        or row.get("ordered_session_ids")
-                        or []
-                    )
-                ],
-            }
-        )
+        appended_row = {
+            "subject_id": row.get("subject_id"),
+            "subject_index": global_subject_index,
+            "ordered_session_ids": ordered_session_ids,
+            "ordered_source_session_ids": [
+                str(value)
+                for value in (
+                    row.get("ordered_source_session_ids")
+                    or row.get("ordered_session_ids")
+                    or []
+                )
+            ],
+        }
+        if carry_session_numbers and row.get("ordered_session_numbers") is not None:
+            appended_row["ordered_session_numbers"] = [
+                int(value) for value in row["ordered_session_numbers"]
+            ]
+        appended_rows.append(appended_row)
         session_max_index_by_subject_index[global_subject_index] = int(len(ordered_session_ids))
 
     if source_session_context is None:
@@ -721,11 +745,19 @@ def _build_extended_session_metadata(
                 "per_subject": [],
             }
         else:
-            return None, session_max_index_by_subject_index
-    return extend_session_context(
+            return None, session_max_index_by_subject_index, None
+    extended_session_context = extend_session_context(
         source_session_context,
         appended_rows=appended_rows,
-    ), session_max_index_by_subject_index
+    )
+    return (
+        extended_session_context,
+        session_max_index_by_subject_index,
+        session_number_by_subject_index_from_session_context(
+            extended_session_context,
+            n_subjects=int(total_subject_count),
+        ),
+    )
 
 
 def _maybe_prepend_session_indices(
@@ -969,7 +1001,11 @@ def _build_global_heldout_bundle(
     raw_df = local_bundle.raw.copy()
     raw_df["subject_index"] = raw_df["subject_id"].map(updated_subject_id_to_index)
 
-    session_context, session_max_index_by_subject_index = _build_extended_session_metadata(
+    (
+        session_context,
+        session_max_index_by_subject_index,
+        session_number_by_subject_index,
+    ) = _build_extended_session_metadata(
         source_run=source_run,
         total_subject_count=len(updated_index_to_subject_id),
         local_bundle=local_bundle,
@@ -986,6 +1022,8 @@ def _build_global_heldout_bundle(
             "index_to_subject_id": updated_index_to_subject_id,
             "num_subjects": int(len(updated_index_to_subject_id)),
             "session_max_index_by_subject_index": session_max_index_by_subject_index,
+            # Replaces the local (held-out-only) table; None when any row lacks k.
+            "session_number_by_subject_index": session_number_by_subject_index,
             "train_session_ids": list(local_bundle.metadata.get("train_session_ids") or []),
             "eval_session_ids": list(local_bundle.metadata.get("eval_session_ids") or []),
             "heldout_subject_ids": list(retained_heldout_subject_ids),
@@ -1160,6 +1198,7 @@ def _make_heldout_gru_network(
         session_max_index_by_subject_index=list(
             metadata.get("session_max_index_by_subject_index") or []
         ),
+        session_number_by_subject_index=session_cfg["session_number_by_subject_index"],
     )
     if session_lambda == 1.0:
         return gru_make_network
