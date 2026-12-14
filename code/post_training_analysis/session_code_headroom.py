@@ -388,7 +388,13 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
+    import jax
+
     from post_training_analysis.gru_step import GruStep
+
+    # Full float32 matmuls: on an A100 the default (TF32) drifts over a session's ~1000 steps by
+    # up to 0.007 in log p (study 19 smoke), which fails the delta = 0 check; on CPU it is 3e-6.
+    jax.config.update("jax_default_matmul_precision", "highest")
     from post_training_analysis.heldout_rescore import rebuild_tuned_heldout_model
 
     args = _parser().parse_args(argv)
