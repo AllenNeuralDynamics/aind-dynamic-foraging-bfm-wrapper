@@ -340,11 +340,23 @@ penalties. The data loader prepends `subject_index` as input feature 0.
 A learned, session-indexed perturbation (a "session-delta" MLP) is added on top of
 each subject embedding, gated by a curriculum schedule (0 during pretrain, linear
 ramp over warmup, 1 after). Controlled by `architecture.session_encoding_type`
-(`none|scalar|fourier`), `session_integration_type`, `session_fourier_k`,
+(`none|scalar|fourier|log_session_number`), `session_integration_type`, `session_fourier_k`,
 `session_delta_n_layers/hidden_size`, and `session_n_pretrain_steps/n_warmup_steps`
 (null → ~30%/~20% of total steps). Optional zero-mean regularization via
 `training.lambda_reg_session`. Core math: `models/session_conditioning.py`. When
 enabled, input feature 1 is `session_index`.
+
+The session clock (the input to the session-delta MLP):
+- `scalar` / `fourier`: the phase `session_index / K`, where K is the mouse's session count
+  in the loaded data (so K is future information).
+- `log_session_number` (GRU only; #138): `log(1 + k) / log(101)`, one fixed scale for every
+  mouse. k is the mouse's session-day number in the database session table: the dense rank
+  of the session's date among **all** of the mouse's session dates (every task and stage),
+  1-based, so two sessions on one day share k. The `mice_snapshot` loader derives k from the
+  pinned snapshot and stores it per session in `session_context` (`ordered_session_numbers`)
+  and as `metadata.session_number_by_subject_index`; held-out fine-tuning appends the held-out
+  mice's rows. Other loaders (file, synthetic) carry no k, so this encoding raises there, and
+  the disRNN trainer refuses it.
 
 ### disRNN specifics
 - **Penalties** (`model.penalties`): KL information-bottleneck weights on the
@@ -783,6 +795,11 @@ environment.
 ## Changelog
 
 > Add a dated entry (newest first) whenever you add or change a feature.
+
+### 2026-12-14
+- **`session_encoding_type: log_session_number`** (#138): a GRU session clock from the mouse's
+  real session-day number k in the session table, feature `log(1 + k) / log(101)`; no per-mouse
+  K. See §5 "Session conditioning". `none`, `scalar` and `fourier` are unchanged.
 
 ### 2026-12-12
 - **`data.choice_coding`** (#135): `scalar` (default) or `onehot` previous-choice input for 3-way

@@ -624,6 +624,7 @@ class GruTrainer(BaseMultisubjectTrainer):
                 self.architecture.get("session_delta_hidden_size", 16)
             ),
             "session_max_index_by_subject_index": (),
+            "session_number_by_subject_index": (),
         }
         if is_multisubject:
             subject_embedding_size = self.architecture.get("subject_embedding_size")
@@ -824,6 +825,9 @@ class GruTrainer(BaseMultisubjectTrainer):
                 int(value)
                 for value in session_conditioning_cfg["session_max_index_by_subject_index"]
             ),
+            session_number_by_subject_index=session_conditioning_cfg[
+                "session_number_by_subject_index"
+            ],
         )
 
         def _session_curriculum_lambda_for_step(current_step: int) -> float:

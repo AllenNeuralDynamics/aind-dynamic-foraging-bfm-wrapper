@@ -29,6 +29,7 @@ from utils.multisubject import (
     load_subject_index_map,
     normalize_subject_id,
     ordered_session_context_rows,
+    session_number_by_subject_index_from_session_context,
     subject_embeddings_to_dataframe,
 )
 
@@ -384,6 +385,13 @@ def _load_analysis_metadata(
     metadata["session_max_index_by_subject_index"] = [
         int(value) for value in session_max_index_by_subject_index
     ]
+    if metadata.get("session_number_by_subject_index") is None:
+        session_number_by_subject_index = session_number_by_subject_index_from_session_context(
+            session_context,
+            n_subjects=len(resolved_index_to_subject_id),
+        )
+        if session_number_by_subject_index is not None:
+            metadata["session_number_by_subject_index"] = session_number_by_subject_index
     metadata["train_session_ids"] = [
         str(session_id) for session_id in metadata.get("train_session_ids") or []
     ]
@@ -1107,6 +1115,9 @@ def _generate_session_context_plots(
         train_session_ids=metadata.get("train_session_ids"),
         eval_session_ids=metadata.get("eval_session_ids"),
         selected_subject_indices=list(range(int(metadata["num_subjects"]))),
+        session_number_by_subject_index=session_conditioning_cfg[
+            "session_number_by_subject_index"
+        ],
     )
     if plot_df.empty:
         return {}, ["Skipped session-context plots because no session-conditioned rows were produced."]

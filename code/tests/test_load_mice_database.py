@@ -237,6 +237,63 @@ class TestLoadMiceFromDatabase(unittest.TestCase):
         # Direct selection scopes the session read to those subjects.
         self.assertEqual(set(captured["subjects"]), {"c00", "c01"})
 
+    def test_session_number_ranks_every_session_date_of_the_mouse(self):
+        # k ranks ALL of the mouse's dates: other tasks and non-mature stages count, two
+        # sessions on one day share k, and k is not the position among the returned sessions.
+        sessions = pd.DataFrame(
+            [
+                ("m_2024-01-01_1", "2024-01-01", "Other Task", "STAGE_1"),
+                ("m_2024-01-02_1", "2024-01-02", "Coupled Baiting", "STAGE_FINAL"),
+                ("m_2024-01-02_2", "2024-01-02", "Coupled Baiting", "STAGE_FINAL"),
+                ("m_2024-01-05_1", "2024-01-05", "Coupled Baiting", "STAGE_2"),
+                ("m_2024-01-09_1", "2024-01-09", "Coupled Baiting", "STAGE_FINAL"),
+            ],
+            columns=["_session_id", "session_date", "task", "current_stage_actual"],
+        ).assign(subject_id="m", curriculum_name=lambda df: df["task"])
+        sel, fetch = self._patches(sessions=sessions)
+        with sel, fetch:
+            df, _ = load_mice_from_database(
+                subject_ids=["m"],
+                mature_only=True,
+                cols_to_retain=[*DEFAULT_COLS, load_mice_database.SESSION_NUMBER_COL],
+            )
+        k_by_session = (
+            df.groupby("ses_idx")[load_mice_database.SESSION_NUMBER_COL].first().to_dict()
+        )
+        self.assertEqual(
+            k_by_session,
+            {"m_2024-01-02_1": 2, "m_2024-01-02_2": 2, "m_2024-01-09_1": 4},
+        )
+
+    def test_session_number_through_the_selection_pipeline(self):
+        # The ratio pipeline reads every subject's sessions; k still ranks all of the mouse's
+        # dates, including an off-curriculum, non-mature first session that is not returned.
+        sessions = _RANKING_DF.copy()
+        c04 = sessions.index[sessions["subject_id"] == "c04"]
+        first = sessions.loc[c04, "session_date"].idxmin()
+        sessions.loc[first, ["task", "current_stage_actual"]] = ["Other Task", "STAGE_1"]
+        col = load_mice_database.SESSION_NUMBER_COL
+        sel, fetch = self._patches(sessions=sessions)
+        with sel, fetch:
+            df, held_ids = load_mice_from_database(
+                split="heldout",
+                curricula=["Coupled Baiting"],
+                mature_only=True,
+                cols_to_retain=[*DEFAULT_COLS, col],
+            )
+        self.assertIn("c04", held_ids)
+        c04_sessions = sessions.loc[c04]
+        expected = dict(
+            zip(
+                c04_sessions["_session_id"],
+                c04_sessions["session_date"].rank(method="dense").astype(int),
+            )
+        )
+        returned = df[df["subject_id"] == "c04"].groupby("ses_idx")[col].first().to_dict()
+        self.assertEqual(returned, {s: expected[s] for s in returned})
+        self.assertEqual(len(returned), len(c04_sessions) - 1)
+        self.assertEqual(min(returned.values()), 2)
+
     def test_invalid_split_raises(self):
         with self.assertRaises(ValueError):
             load_mice_from_database(split="bogus")

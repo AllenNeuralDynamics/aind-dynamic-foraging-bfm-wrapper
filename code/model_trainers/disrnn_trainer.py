@@ -330,6 +330,14 @@ class DisrnnTrainer(BaseMultisubjectTrainer):
             output_dir=output_dir,
             seed=seed,
         )
+        if (
+            str(self.architecture.get("session_encoding_type", "none")).strip().lower()
+            == "log_session_number"
+        ):
+            raise ValueError(
+                "session_encoding_type='log_session_number' is not supported for disRNN; "
+                "it is built for the GRU only."
+            )
         self.penalties = resolve_disrnn_penalties(penalties)
         self.distillation = resolve_distillation_config(
             _to_dict(distillation) if distillation is not None else None
