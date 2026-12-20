@@ -67,6 +67,26 @@ class SaveTrainStateTest(unittest.TestCase):
         # PRNG key round-trips so the resumed stream is deterministic.
         self.assertTrue(jnp.array_equal(restored.random_key, random_key))
 
+    def test_loop_state_round_trips_and_defaults_to_empty(self) -> None:
+        params, opt_state, key = _make_state(seed=2)
+        loop_state = {"checkpoint_records": [{"step": 10, "eval_likelihood": 0.6}],
+                      "early_stopping": {"best": 0.6, "stale": 1}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "checkpoints"
+            save_train_state(root / "step_10", steps_completed=10, params=params,
+                             opt_state=opt_state, random_key=key, training_losses=[],
+                             validation_losses=[], loop_state=loop_state)
+            restored = find_latest_resumable_state(root)
+            # A sidecar written before loop_state existed resumes with an empty one.
+            with (root / "step_10" / TRAIN_STATE_FILENAME).open("rb") as handle:
+                payload = pickle.load(handle)
+            del payload["loop_state"]
+            with (root / "step_10" / TRAIN_STATE_FILENAME).open("wb") as handle:
+                pickle.dump(payload, handle)
+            old = find_latest_resumable_state(root)
+        self.assertEqual(restored.loop_state, loop_state)
+        self.assertEqual(old.loop_state, {})
+
     def test_picks_highest_step(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "checkpoints"

@@ -7,8 +7,10 @@ optimizer state, the evolving PRNG key and the completed-step counter are not
 captured, so a re-launched job would restart from scratch.
 
 For preemption recovery this module persists the *full* training state -
-parameters, optimizer state, PRNG key, completed-step counter and the
-accumulated loss history - as a single pickle sidecar (``train_state.pkl``)
+parameters, optimizer state, PRNG key, completed-step counter, the
+accumulated loss history and the trainer's loop bookkeeping (``loop_state``:
+the checkpoint records that become ``checkpoints/index.json`` and the
+early-stopping state, wrapper #141) - as a single pickle sidecar (``train_state.pkl``)
 written atomically alongside ``params.json`` in each ``step_<N>`` checkpoint
 directory. On (re)start, :func:`find_latest_resumable_state` scans the
 checkpoint root for the highest step with a loadable sidecar so training can
@@ -46,6 +48,8 @@ class ResumeState(NamedTuple):
     training_losses: list[float]
     validation_losses: list[float]
     checkpoint_dir: Path
+    # Trainer bookkeeping saved with the checkpoint ({} for sidecars written before it existed).
+    loop_state: dict
 
 
 def _to_device_arrays(tree: Any) -> Any:
@@ -67,6 +71,7 @@ def save_train_state(
     random_key: Any,
     training_losses: Any,
     validation_losses: Any,
+    loop_state: dict | None = None,
 ) -> Path:
     """Atomically write the full training state into ``checkpoint_dir``.
 
@@ -83,6 +88,7 @@ def save_train_state(
         "random_key": random_key,
         "training_losses": list(training_losses),
         "validation_losses": list(validation_losses),
+        "loop_state": dict(loop_state or {}),
     }
     final_path = checkpoint_dir / TRAIN_STATE_FILENAME
     tmp_path = checkpoint_dir / (TRAIN_STATE_FILENAME + ".tmp")
@@ -136,5 +142,6 @@ def find_latest_resumable_state(
             training_losses=list(payload.get("training_losses", [])),
             validation_losses=list(payload.get("validation_losses", [])),
             checkpoint_dir=child,
+            loop_state=dict(payload.get("loop_state") or {}),
         )
     return None

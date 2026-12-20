@@ -325,6 +325,56 @@ class TestGruTrainer(unittest.TestCase):
         self.assertTrue((self.output_dir / "checkpoints" / "step_2").exists())
         self.assertFalse((self.output_dir / "checkpoints" / "step_4").exists())
 
+    def test_resume_keeps_checkpoint_index_and_early_stopping_state(self):
+        """A run resumed mid-way stops where it would have uninterrupted and keeps every
+        checkpoint in index.json (wrapper #141: both used to be lost on resume)."""
+
+        def make_trainer():
+            return GruTrainer(
+                architecture={"hidden_size": 8, "num_layers": 1},
+                training={
+                    "lr": 1e-3,
+                    "n_steps": 8,
+                    "loss": "categorical",
+                    "loss_param": 1,
+                    "max_grad_norm": 1.0,
+                    "checkpoint_every_n_steps": 2,
+                    "checkpoint_plot_split_examples_every_n": 0,
+                    "checkpoint_save_output_df_every_n": 0,
+                    "checkpoint_log_eval_to_wandb": False,
+                    "checkpoint_log_split_examples_to_wandb": False,
+                    "checkpoint_run_heldout_eval": False,
+                    # min_delta 1.0: the first armed evaluation is the best, every later one
+                    # is stale, so the run stops at step 6 (best 2, stale 4 and 6).
+                    "early_stopping": {
+                        "enabled": True,
+                        "metric": "eval_likelihood",
+                        "min_delta": 1.0,
+                        "patience": 2,
+                        "start_after_step": 0,
+                    },
+                },
+                output_dir=str(self.output_dir),
+                seed=42,
+            )
+
+        uninterrupted = make_trainer().fit(self.bundle)
+        self.assertEqual(uninterrupted["training_steps_completed"], 6)
+
+        # Preempted right after the step-4 checkpoint: step 6 and the final outputs never existed.
+        shutil.rmtree(self.output_dir / "checkpoints" / "step_6")
+        (self.output_dir / "checkpoints" / "index.json").unlink()
+
+        resumed = make_trainer().fit(self.bundle)
+        index = json.loads((self.output_dir / "checkpoints" / "index.json").read_text())
+
+        self.assertEqual(resumed["training_steps_completed"], 6)
+        self.assertEqual([c["step"] for c in index["checkpoints"]], [2, 4, 6])
+        self.assertEqual(
+            [c["eval_likelihood"] for c in index["checkpoints"][:2]],
+            [c["eval_likelihood"] for c in uninterrupted["checkpoints"][:2]],
+        )
+
     def test_multisubject_training_exports_subject_artifacts(self):
         trainer = GruTrainer(
             architecture={

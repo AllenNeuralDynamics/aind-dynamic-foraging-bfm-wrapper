@@ -1035,6 +1035,14 @@ class GruTrainer(BaseMultisubjectTrainer):
                 steps_completed = resume_state.steps_completed
                 all_training_losses = list(resume_state.training_losses)
                 all_validation_losses = list(resume_state.validation_losses)
+                # The checkpoints before the resume stay in index.json, so best_eval
+                # sees them (wrapper #141).
+                checkpoint_records = list(
+                    resume_state.loop_state.get("checkpoint_records", [])
+                )
+                checkpoint_heldout_summaries = list(
+                    resume_state.loop_state.get("checkpoint_heldout_summaries", [])
+                )
             else:
                 opt_state = init_opt_state
                 random_key = key
@@ -1077,8 +1085,13 @@ class GruTrainer(BaseMultisubjectTrainer):
             # Used to let the session-conditioning curriculum reach lambda=1 and train a
             # while before early stopping can fire (otherwise it stops in pretrain/warm-up).
             _es_start_after = int(_es_cfg.get("start_after_step", 0) or 0)
-            _es_best = float("-inf")
-            _es_stale = 0
+            # Restored on resume, so a resumed run stops where it would have
+            # uninterrupted (wrapper #141).
+            _es_state = (
+                resume_state.loop_state.get("early_stopping", {}) if resume_state else {}
+            )
+            _es_best = float(_es_state.get("best", float("-inf")))
+            _es_stale = int(_es_state.get("stale", 0))
             if _es_enabled:
                 logger.info(
                     "Early stopping enabled: metric=%s min_delta=%s patience=%s "
@@ -1116,20 +1129,6 @@ class GruTrainer(BaseMultisubjectTrainer):
                 checkpoint_params_path = checkpoint_dir / "params.json"
                 with checkpoint_params_path.open("w") as f:
                     f.write(json.dumps(params, cls=rnn_utils.NpJnpJsonEncoder))
-
-                # Persist the full training state (params + optimizer + PRNG key +
-                # step + loss history) so a preempted job can resume from here.
-                # random_key/steps_completed are already advanced for the *next*
-                # chunk, so the restored state continues seamlessly.
-                save_train_state(
-                    checkpoint_dir,
-                    steps_completed=steps_completed,
-                    params=params,
-                    opt_state=opt_state,
-                    random_key=random_key,
-                    training_losses=all_training_losses,
-                    validation_losses=all_validation_losses,
-                )
 
                 train_likelihood_ckpt: float | None = None
                 if args.checkpoint_eval_on_train_split:
@@ -1511,9 +1510,10 @@ class GruTrainer(BaseMultisubjectTrainer):
                             exc,
                         )
 
-                # --- Early-stopping check (opt-in; checkpoint already saved above) ---
+                # --- Early-stopping check (opt-in; params saved above, full state below) ---
                 # Gated: only arm once steps_completed >= start_after_step, so the
                 # session-conditioning curriculum reaches lambda=1 (+ buffer) first.
+                _es_stop = False
                 if _es_enabled and steps_completed >= _es_start_after:
                     _es_val = (
                         train_likelihood_ckpt
@@ -1535,7 +1535,31 @@ class GruTrainer(BaseMultisubjectTrainer):
                                 steps_completed, _es_metric, _es_val, _es_best,
                                 _es_stale, _es_patience, _es_overfit,
                             )
-                            break
+                            _es_stop = True
+
+                # Persist the full training state (params + optimizer + PRNG key +
+                # step + loss history + this checkpoint's records and early-stopping
+                # state) so a preempted job can resume from here. Saved last, once the
+                # checkpoint is evaluated, so the sidecar holds the complete loop state;
+                # a job stopped before this line resumes from the previous checkpoint.
+                # random_key/steps_completed are already advanced for the *next*
+                # chunk, so the restored state continues seamlessly.
+                save_train_state(
+                    checkpoint_dir,
+                    steps_completed=steps_completed,
+                    params=params,
+                    opt_state=opt_state,
+                    random_key=random_key,
+                    training_losses=all_training_losses,
+                    validation_losses=all_validation_losses,
+                    loop_state={
+                        "checkpoint_records": checkpoint_records,
+                        "checkpoint_heldout_summaries": checkpoint_heldout_summaries,
+                        "early_stopping": {"best": _es_best, "stale": _es_stale},
+                    },
+                )
+                if _es_stop:
+                    break
 
             losses = {
                 "training_loss": np.asarray(all_training_losses, dtype=float),
