@@ -552,7 +552,7 @@ class TestDisrnnTrainer(unittest.TestCase):
         """A resumed run keeps every checkpoint in index.json, so best_eval can still pick
         one written before the resume (wrapper #141: the records used to start empty)."""
 
-        def make_trainer() -> DisrnnTrainer:
+        def make_trainer(output_dir: Path) -> DisrnnTrainer:
             return DisrnnTrainer(
                 architecture={
                     "latent_size": 4,
@@ -596,22 +596,34 @@ class TestDisrnnTrainer(unittest.TestCase):
                 seed=42,
             )
 
+        source_dir = Path(tempfile.mkdtemp(prefix="resume_index_src_"))
         output_dir = Path(tempfile.mkdtemp(prefix="resume_index_"))
+        self.addCleanup(shutil.rmtree, source_dir, ignore_errors=True)
         self.addCleanup(shutil.rmtree, output_dir, ignore_errors=True)
 
-        uninterrupted = make_trainer().fit(self.bundle)
+        uninterrupted = make_trainer(source_dir).fit(self.bundle)
         self.assertEqual([c["step"] for c in uninterrupted["checkpoints"]], [2, 4, 6])
 
-        # Preempted right after the step-4 checkpoint: step 6 and the final outputs never existed.
+        # Preempted right after the step-4 checkpoint: step 6 and the final outputs never
+        # existed. The checkpoints are resumed in another output dir, as restore_from_run_id
+        # does, so the restored params paths must point there, not at the source run.
+        shutil.copytree(source_dir / "checkpoints", output_dir / "checkpoints")
         shutil.rmtree(output_dir / "checkpoints" / "step_6")
         (output_dir / "checkpoints" / "index.json").unlink()
 
         with self.assertLogs("model_trainers.disrnn_trainer", level="INFO") as resume_logs:
-            make_trainer().fit(self.bundle)
+            make_trainer(output_dir).fit(self.bundle)
         self.assertTrue(any("Resuming" in line for line in resume_logs.output))
 
         index = json.loads((output_dir / "checkpoints" / "index.json").read_text())
         self.assertEqual([c["step"] for c in index["checkpoints"]], [2, 4, 6])
+        self.assertEqual(
+            [c["params_path"] for c in index["checkpoints"]],
+            [
+                str(output_dir / "checkpoints" / f"step_{step}" / "params.json")
+                for step in (2, 4, 6)
+            ],
+        )
         np.testing.assert_allclose(
             [c["eval_likelihood"] for c in index["checkpoints"]],
             [c["eval_likelihood"] for c in uninterrupted["checkpoints"]],

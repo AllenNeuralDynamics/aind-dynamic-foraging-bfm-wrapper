@@ -1424,13 +1424,22 @@ class DisrnnTrainer(BaseMultisubjectTrainer):
                 opt_state = resume_state.opt_state
                 random_key = resume_state.random_key
                 # The checkpoints before the resume stay in index.json, so best_eval
-                # sees them (wrapper #141).
-                checkpoint_records = list(
-                    resume_state.loop_state.get("checkpoint_records", [])
-                )
-                checkpoint_heldout_summaries = list(
-                    resume_state.loop_state.get("checkpoint_heldout_summaries", [])
-                )
+                # sees them (wrapper #141). params_path is rebuilt under this run's
+                # checkpoint root: restore_from_run_id seeds the checkpoints into a new
+                # output dir, and the saved paths still name the source run's.
+                def _restored(key: str) -> list[dict[str, Any]]:
+                    restored = []
+                    for record in resume_state.loop_state.get(key, []):
+                        record = dict(record)
+                        if "params_path" in record and "step" in record:
+                            record["params_path"] = str(
+                                checkpoint_root / f"step_{int(record['step'])}" / "params.json"
+                            )
+                        restored.append(record)
+                    return restored
+
+                checkpoint_records = _restored("checkpoint_records")
+                checkpoint_heldout_summaries = _restored("checkpoint_heldout_summaries")
             else:
                 all_training_losses = []
                 all_validation_losses = []
