@@ -26,6 +26,7 @@ from base.types import DatasetBundle
 from model_trainers.base_multisubject_trainer import BaseMultisubjectTrainer
 from model_trainers.checkpoint_resume import (
     find_latest_resumable_state,
+    rebase_checkpoint_paths,
     save_train_state,
 )
 from models.gru_network import make_gru_network
@@ -1036,12 +1037,14 @@ class GruTrainer(BaseMultisubjectTrainer):
                 all_training_losses = list(resume_state.training_losses)
                 all_validation_losses = list(resume_state.validation_losses)
                 # The checkpoints before the resume stay in index.json, so best_eval
-                # sees them (wrapper #141).
-                checkpoint_records = list(
-                    resume_state.loop_state.get("checkpoint_records", [])
+                # sees them (wrapper #141). Their file paths are rebased onto this run's
+                # checkpoint root: a restore_from_run_id seed carries the source run's paths.
+                checkpoint_records = rebase_checkpoint_paths(
+                    resume_state.loop_state.get("checkpoint_records", []), checkpoint_root
                 )
-                checkpoint_heldout_summaries = list(
-                    resume_state.loop_state.get("checkpoint_heldout_summaries", [])
+                checkpoint_heldout_summaries = rebase_checkpoint_paths(
+                    resume_state.loop_state.get("checkpoint_heldout_summaries", []),
+                    checkpoint_root,
                 )
             else:
                 opt_state = init_opt_state
@@ -1093,8 +1096,9 @@ class GruTrainer(BaseMultisubjectTrainer):
             _es_best = float(_es_state.get("best", float("-inf")))
             _es_stale = int(_es_state.get("stale", 0))
             # A job stopped after a checkpoint decided to stop (sidecar saved, finalization not
-            # reached) resumes straight into finalization, without training another chunk.
-            _es_stopped = bool(_es_state.get("stopped", False))
+            # reached) resumes straight into finalization, without training another chunk. Only
+            # while early stopping is on: an extension with it off trains on.
+            _es_stopped = _es_enabled and bool(_es_state.get("stopped", False))
             if _es_enabled:
                 logger.info(
                     "Early stopping enabled: metric=%s min_delta=%s patience=%s "
