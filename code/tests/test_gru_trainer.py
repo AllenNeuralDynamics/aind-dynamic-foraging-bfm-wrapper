@@ -375,6 +375,16 @@ class TestGruTrainer(unittest.TestCase):
             [c["eval_likelihood"] for c in uninterrupted["checkpoints"][:2]],
         )
 
+        # Preempted after the step-6 checkpoint decided to stop, before finalization: the resumed
+        # job must finalize at step 6, not train on to step 8.
+        (self.output_dir / "checkpoints" / "index.json").unlink()
+        stopped = make_trainer().fit(self.bundle)
+        index = json.loads((self.output_dir / "checkpoints" / "index.json").read_text())
+
+        self.assertEqual(stopped["training_steps_completed"], 6)
+        self.assertEqual([c["step"] for c in index["checkpoints"]], [2, 4, 6])
+        self.assertFalse((self.output_dir / "checkpoints" / "step_8").exists())
+
     def test_multisubject_training_exports_subject_artifacts(self):
         trainer = GruTrainer(
             architecture={

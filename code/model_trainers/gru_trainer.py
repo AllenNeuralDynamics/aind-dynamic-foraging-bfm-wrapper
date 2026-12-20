@@ -1092,6 +1092,9 @@ class GruTrainer(BaseMultisubjectTrainer):
             )
             _es_best = float(_es_state.get("best", float("-inf")))
             _es_stale = int(_es_state.get("stale", 0))
+            # A job stopped after a checkpoint decided to stop (sidecar saved, finalization not
+            # reached) resumes straight into finalization, without training another chunk.
+            _es_stopped = bool(_es_state.get("stopped", False))
             if _es_enabled:
                 logger.info(
                     "Early stopping enabled: metric=%s min_delta=%s patience=%s "
@@ -1099,7 +1102,7 @@ class GruTrainer(BaseMultisubjectTrainer):
                     _es_metric, _es_min_delta, _es_patience, _es_guard, _es_start_after,
                 )
 
-            while steps_completed < args.n_steps:
+            while steps_completed < args.n_steps and not _es_stopped:
                 chunk_steps = min(
                     args.checkpoint_every_n_steps,
                     args.n_steps - steps_completed,
@@ -1555,7 +1558,9 @@ class GruTrainer(BaseMultisubjectTrainer):
                     loop_state={
                         "checkpoint_records": checkpoint_records,
                         "checkpoint_heldout_summaries": checkpoint_heldout_summaries,
-                        "early_stopping": {"best": _es_best, "stale": _es_stale},
+                        "early_stopping": {
+                            "best": _es_best, "stale": _es_stale, "stopped": _es_stop,
+                        },
                     },
                 )
                 if _es_stop:
