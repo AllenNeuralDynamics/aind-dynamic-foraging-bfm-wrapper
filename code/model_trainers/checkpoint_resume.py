@@ -100,6 +100,36 @@ def save_train_state(
     return final_path
 
 
+def rebase_checkpoint_paths(records: list[Any], checkpoint_root: str | os.PathLike[str]) -> list[Any]:
+    """Point restored checkpoint records at this run's files.
+
+    A ``restore_from_run_id`` seed copies the source run's checkpoints, so the records in its
+    ``loop_state`` name files under the source run's checkpoint root (params, output_df, plots,
+    split examples). The old root is read from the first record's ``params_path``
+    (``<root>/step_<N>/params.json``); every string equal to it or under it is rewritten under
+    ``checkpoint_root``. A no-op when the roots match (a resume in the same run).
+    """
+    new_root = str(Path(checkpoint_root))
+    old_root = next(
+        (str(Path(r["params_path"]).parent.parent) for r in records
+         if isinstance(r, dict) and r.get("params_path")),
+        None,
+    )
+    if old_root is None or old_root == new_root:
+        return list(records)
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, str) and (value == old_root or value.startswith(old_root + os.sep)):
+            return new_root + value[len(old_root):]
+        if isinstance(value, dict):
+            return {k: walk(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [walk(v) for v in value]
+        return value
+
+    return [walk(r) for r in records]
+
+
 def find_latest_resumable_state(
     checkpoint_root: str | os.PathLike[str],
 ) -> ResumeState | None:

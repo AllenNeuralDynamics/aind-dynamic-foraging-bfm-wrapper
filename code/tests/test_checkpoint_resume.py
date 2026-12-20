@@ -14,6 +14,7 @@ import optax
 from model_trainers.checkpoint_resume import (
     TRAIN_STATE_FILENAME,
     find_latest_resumable_state,
+    rebase_checkpoint_paths,
     save_train_state,
 )
 
@@ -86,6 +87,22 @@ class SaveTrainStateTest(unittest.TestCase):
             old = find_latest_resumable_state(root)
         self.assertEqual(restored.loop_state, loop_state)
         self.assertEqual(old.loop_state, {})
+
+    def test_rebase_checkpoint_paths(self) -> None:
+        old, new = "/runs/a/checkpoints", "/runs/b/checkpoints"
+        records = [{"step": 2, "params_path": f"{old}/step_2/params.json",
+                    "output_df_path": f"{old}/step_2/output_df.csv",
+                    "plot_paths": {"x": f"{old}/step_2/x.png", "y": None},
+                    "split_examples": {"eval": {"plots": {"p": [f"{old}/step_2/eval/p.png"]}}},
+                    "other": "/runs/a/checkpoints-seeded/step_2/keep.png"}]
+        out = rebase_checkpoint_paths(records, new)
+        self.assertEqual(out[0]["params_path"], f"{new}/step_2/params.json")
+        self.assertEqual(out[0]["output_df_path"], f"{new}/step_2/output_df.csv")
+        self.assertEqual(out[0]["plot_paths"], {"x": f"{new}/step_2/x.png", "y": None})
+        self.assertEqual(out[0]["split_examples"]["eval"]["plots"]["p"], [f"{new}/step_2/eval/p.png"])
+        self.assertEqual(out[0]["other"], records[0]["other"])  # a sibling root is not under old
+        self.assertEqual(rebase_checkpoint_paths(records, old), records)  # same root: unchanged
+        self.assertEqual(rebase_checkpoint_paths([], new), [])
 
     def test_picks_highest_step(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
