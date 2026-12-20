@@ -577,7 +577,7 @@ class TestDisrnnTrainer(unittest.TestCase):
                     "max_grad_norm": 1.0,
                     "checkpoint_every_n_steps": 2,
                     "checkpoint_plot_split_examples_every_n": 0,
-                    "checkpoint_save_output_df_every_n": 0,
+                    "checkpoint_save_output_df_every_n": 2,
                     "checkpoint_eval_on_eval_split": True,
                     "checkpoint_eval_on_train_split": False,
                     "checkpoint_log_eval_to_wandb": False,
@@ -624,6 +624,14 @@ class TestDisrnnTrainer(unittest.TestCase):
                 for step in (2, 4, 6)
             ],
         )
+        self.assertEqual(
+            [c["output_df_path"] for c in index["checkpoints"]],
+            [
+                str(output_dir / "checkpoints" / f"step_{step}" / "output_df.csv")
+                for step in (2, 4, 6)
+            ],
+        )
+        self.assertNotIn(str(source_dir), json.dumps(index))
         np.testing.assert_allclose(
             [c["eval_likelihood"] for c in index["checkpoints"]],
             [c["eval_likelihood"] for c in uninterrupted["checkpoints"]],
