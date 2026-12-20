@@ -27,6 +27,7 @@ from base.types import DatasetBundle
 from model_trainers.base_multisubject_trainer import BaseMultisubjectTrainer
 from model_trainers.checkpoint_resume import (
     find_latest_resumable_state,
+    rebase_checkpoint_paths,
     save_train_state,
 )
 from models import multisubject_disrnn as local_multisubject_disrnn
@@ -304,35 +305,6 @@ def _validate_multisubject_dataset_inputs(
             "Multisubject disRNN "
             f"{context} expected padded rows to use session id -1, got {bad_values}."
         )
-
-
-def _rebase_checkpoint_paths(records: list[dict[str, Any]], checkpoint_root: Path) -> list[dict[str, Any]]:
-    """Copy restored checkpoint records with every path under their old checkpoint root moved
-    under ``checkpoint_root``.
-
-    The old root is the one the records' ``params_path`` (``<root>/step_<N>/params.json``)
-    names. Paths that do not start with it are kept as they are.
-    """
-    old_root = next(
-        (str(Path(r["params_path"]).parent.parent) for r in records if r.get("params_path")),
-        None,
-    )
-    new_root = str(checkpoint_root)
-
-    def rebase(value: Any) -> Any:
-        if isinstance(value, str):
-            if value == old_root or value.startswith(old_root + "/"):
-                return new_root + value[len(old_root):]
-            return value
-        if isinstance(value, dict):
-            return {key: rebase(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [rebase(item) for item in value]
-        return value
-
-    if old_root is None or old_root == new_root:
-        return [dict(r) for r in records]
-    return [rebase(r) for r in records]
 
 
 class DisrnnTrainer(BaseMultisubjectTrainer):
@@ -1456,10 +1428,10 @@ class DisrnnTrainer(BaseMultisubjectTrainer):
                 # sees them (wrapper #141). Their file paths are moved under this run's
                 # checkpoint root: restore_from_run_id seeds the checkpoints into a new
                 # output dir, and the saved paths still name the source run's.
-                checkpoint_records = _rebase_checkpoint_paths(
+                checkpoint_records = rebase_checkpoint_paths(
                     resume_state.loop_state.get("checkpoint_records", []), checkpoint_root
                 )
-                checkpoint_heldout_summaries = _rebase_checkpoint_paths(
+                checkpoint_heldout_summaries = rebase_checkpoint_paths(
                     resume_state.loop_state.get("checkpoint_heldout_summaries", []),
                     checkpoint_root,
                 )
