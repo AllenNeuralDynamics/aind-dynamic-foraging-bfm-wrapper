@@ -1423,6 +1423,14 @@ class DisrnnTrainer(BaseMultisubjectTrainer):
                 steps_completed = resume_state.steps_completed
                 opt_state = resume_state.opt_state
                 random_key = resume_state.random_key
+                # The checkpoints before the resume stay in index.json, so best_eval
+                # sees them (wrapper #141).
+                checkpoint_records = list(
+                    resume_state.loop_state.get("checkpoint_records", [])
+                )
+                checkpoint_heldout_summaries = list(
+                    resume_state.loop_state.get("checkpoint_heldout_summaries", [])
+                )
             else:
                 all_training_losses = []
                 all_validation_losses = []
@@ -1507,20 +1515,6 @@ class DisrnnTrainer(BaseMultisubjectTrainer):
                 checkpoint_params_path = checkpoint_dir / "params.json"
                 with checkpoint_params_path.open("w") as f:
                     f.write(json.dumps(params, cls=rnn_utils.NpJnpJsonEncoder))
-
-                # Persist the full training state (params + optimizer + PRNG key +
-                # step + loss history) so a preempted job can resume from here.
-                # random_key/steps_completed are already advanced for the *next*
-                # chunk, so the restored state continues seamlessly.
-                save_train_state(
-                    checkpoint_dir,
-                    steps_completed=steps_completed,
-                    params=params,
-                    opt_state=opt_state,
-                    random_key=random_key,
-                    training_losses=all_training_losses,
-                    validation_losses=all_validation_losses,
-                )
 
                 train_likelihood_ckpt: float | None = None
                 if args.checkpoint_eval_on_train_split:
@@ -2053,6 +2047,27 @@ class DisrnnTrainer(BaseMultisubjectTrainer):
                         )
 
                 checkpoint_records.append(checkpoint_record)
+
+                # Persist the full training state (params + optimizer + PRNG key +
+                # step + loss history + the checkpoint records) so a preempted job can
+                # resume from here. Saved last, once the checkpoint is evaluated, so the
+                # sidecar holds the complete loop state; a job stopped before this line
+                # resumes from the previous checkpoint (wrapper #141).
+                # random_key/steps_completed are already advanced for the *next*
+                # chunk, so the restored state continues seamlessly.
+                save_train_state(
+                    checkpoint_dir,
+                    steps_completed=steps_completed,
+                    params=params,
+                    opt_state=opt_state,
+                    random_key=random_key,
+                    training_losses=all_training_losses,
+                    validation_losses=all_validation_losses,
+                    loop_state={
+                        "checkpoint_records": checkpoint_records,
+                        "checkpoint_heldout_summaries": checkpoint_heldout_summaries,
+                    },
+                )
 
             losses = {
                 "training_loss": np.asarray(all_training_losses, dtype=float),
