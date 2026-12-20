@@ -531,6 +531,9 @@ class BaseMultisubjectTrainer(ModelTrainer):
             train_session_ids=metadata.get("train_session_ids"),
             eval_session_ids=metadata.get("eval_session_ids"),
             selected_subject_indices=selected_subject_indices,
+            session_number_by_subject_index=session_conditioning_cfg[
+                "session_number_by_subject_index"
+            ],
         )
         if plot_df.empty:
             return None
