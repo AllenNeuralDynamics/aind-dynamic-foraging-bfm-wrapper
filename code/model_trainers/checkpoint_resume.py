@@ -7,8 +7,10 @@ optimizer state, the evolving PRNG key and the completed-step counter are not
 captured, so a re-launched job would restart from scratch.
 
 For preemption recovery this module persists the *full* training state -
-parameters, optimizer state, PRNG key, completed-step counter and the
-accumulated loss history - as a single pickle sidecar (``train_state.pkl``)
+parameters, optimizer state, PRNG key, completed-step counter, the
+accumulated loss history and the trainer's loop bookkeeping (``loop_state``:
+the checkpoint records that become ``checkpoints/index.json`` and the
+early-stopping state, wrapper #141) - as a single pickle sidecar (``train_state.pkl``)
 written atomically alongside ``params.json`` in each ``step_<N>`` checkpoint
 directory. On (re)start, :func:`find_latest_resumable_state` scans the
 checkpoint root for the highest step with a loadable sidecar so training can
@@ -46,6 +48,8 @@ class ResumeState(NamedTuple):
     training_losses: list[float]
     validation_losses: list[float]
     checkpoint_dir: Path
+    # Trainer bookkeeping saved with the checkpoint ({} for sidecars written before it existed).
+    loop_state: dict
 
 
 def _to_device_arrays(tree: Any) -> Any:
@@ -67,6 +71,7 @@ def save_train_state(
     random_key: Any,
     training_losses: Any,
     validation_losses: Any,
+    loop_state: dict | None = None,
 ) -> Path:
     """Atomically write the full training state into ``checkpoint_dir``.
 
@@ -83,6 +88,7 @@ def save_train_state(
         "random_key": random_key,
         "training_losses": list(training_losses),
         "validation_losses": list(validation_losses),
+        "loop_state": dict(loop_state or {}),
     }
     final_path = checkpoint_dir / TRAIN_STATE_FILENAME
     tmp_path = checkpoint_dir / (TRAIN_STATE_FILENAME + ".tmp")
@@ -92,6 +98,36 @@ def save_train_state(
         os.fsync(handle.fileno())
     os.replace(tmp_path, final_path)
     return final_path
+
+
+def rebase_checkpoint_paths(records: list[Any], checkpoint_root: str | os.PathLike[str]) -> list[Any]:
+    """Point restored checkpoint records at this run's files.
+
+    A ``restore_from_run_id`` seed copies the source run's checkpoints, so the records in its
+    ``loop_state`` name files under the source run's checkpoint root (params, output_df, plots,
+    split examples). The old root is read from the first record's ``params_path``
+    (``<root>/step_<N>/params.json``); every string equal to it or under it is rewritten under
+    ``checkpoint_root``. A no-op when the roots match (a resume in the same run).
+    """
+    new_root = str(Path(checkpoint_root))
+    old_root = next(
+        (str(Path(r["params_path"]).parent.parent) for r in records
+         if isinstance(r, dict) and r.get("params_path")),
+        None,
+    )
+    if old_root is None or old_root == new_root:
+        return list(records)
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, str) and (value == old_root or value.startswith(old_root + os.sep)):
+            return new_root + value[len(old_root):]
+        if isinstance(value, dict):
+            return {k: walk(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [walk(v) for v in value]
+        return value
+
+    return [walk(r) for r in records]
 
 
 def find_latest_resumable_state(
@@ -136,5 +172,6 @@ def find_latest_resumable_state(
             training_losses=list(payload.get("training_losses", [])),
             validation_losses=list(payload.get("validation_losses", [])),
             checkpoint_dir=child,
+            loop_state=dict(payload.get("loop_state") or {}),
         )
     return None
