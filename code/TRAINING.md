@@ -804,7 +804,11 @@ environment.
   goes missing again. The restore now also refuses a run that would never read the seed
   (`auto_resume=false` or `checkpoint_every_n_steps<=0`), and uses the trainers' own
   `find_latest_resumable_state` both to skip (only a loadable local checkpoint counts) and to check
-  the download.
+  the download. It refuses a run whose `model.output_dir` is not the seeded directory, and a seed whose
+  saved early-stop decision would end a run that still has early stopping on (set
+  `early_stopping.enabled=false` to extend). A restore interrupted mid-download leaves
+  `outputs/.restore_in_progress`; the next start clears that seed and restores again.
+  `find_latest_resumable_state` now also skips a sidecar that decodes but lacks a required field.
 
 ### 2026-12-14
 - **`session_encoding_type: log_session_number`** (#138): a GRU session clock from the mouse's

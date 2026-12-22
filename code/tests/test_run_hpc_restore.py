@@ -30,11 +30,14 @@ except ModuleNotFoundError as exc:  # pragma: no cover - environment dependent
     IMPORT_ERROR = exc
 
 
-def _write_state(step_dir: Path, step: int) -> None:
-    """A loadable train_state.pkl, as checkpoint_resume.save_train_state writes it."""
+def _write_state(step_dir: Path, step: int, loop_state: dict | None = None, drop: str | None = None) -> None:
+    """A train_state.pkl as checkpoint_resume.save_train_state writes it (``drop`` removes a field)."""
     step_dir.mkdir(parents=True, exist_ok=True)
+    payload = {"steps_completed": step, "params": {}, "opt_state": {}, "random_key": 0,
+               "loop_state": loop_state or {}}
+    payload.pop(drop, None)
     with (step_dir / "train_state.pkl").open("wb") as handle:
-        pickle.dump({"steps_completed": step, "params": {}, "opt_state": {}, "random_key": 0}, handle)
+        pickle.dump(payload, handle)
 
 
 class TestRunHpcCallsRestore(unittest.TestCase):
@@ -58,11 +61,12 @@ class TestRunHpcCallsRestore(unittest.TestCase):
 
 @unittest.skipUnless(DEPS, f"run helper dependencies unavailable: {IMPORT_ERROR}")
 class TestRestoreHelper(unittest.TestCase):
-    def _cfg(self, **training):
+    def _cfg(self, base, output_dir=None, **training):
         return OmegaConf.create({
             "wandb": {"entity": "NeuralDynamics", "project": "proj"},
-            "model": {"type": "gru", "training": {"restore_from_run_id": "src-run", "auto_resume": True,
-                                                  "checkpoint_every_n_steps": 10000, **training}},
+            "model": {"type": "gru", "output_dir": str(output_dir or Path(base) / "outputs"),
+                      "training": {"restore_from_run_id": "src-run", "auto_resume": True,
+                                   "checkpoint_every_n_steps": 10000, **training}},
         })
 
     def _api(self, download):
@@ -80,7 +84,7 @@ class TestRestoreHelper(unittest.TestCase):
     def test_seeds_a_loadable_checkpoint_from_the_source_artifact(self):
         with tempfile.TemporaryDirectory() as tmp:
             api = self._api(lambda root: _write_state(Path(root) / "checkpoints" / "step_90000", 90000))
-            self._restore(self._cfg(), tmp, api)
+            self._restore(self._cfg(tmp), tmp, api)
             api.artifact.assert_called_once_with("NeuralDynamics/proj/gru-output-src-run:latest", type="training-output")
             self.assertTrue((Path(tmp) / "outputs" / "checkpoints" / "step_90000" / "train_state.pkl").is_file())
 
@@ -89,28 +93,64 @@ class TestRestoreHelper(unittest.TestCase):
             with self.subTest(**training), tempfile.TemporaryDirectory() as tmp:
                 api = self._api(lambda root: None)
                 with self.assertRaises(ValueError):
-                    self._restore(self._cfg(**training), tmp, api)
+                    self._restore(self._cfg(tmp, **training), tmp, api)
                 api.artifact.assert_not_called()
 
     def test_fails_when_the_download_has_no_loadable_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             api = self._api(lambda root: (Path(root) / "checkpoints" / "step_90000").mkdir(parents=True))
             with self.assertRaises(RuntimeError):
-                self._restore(self._cfg(), tmp, api)
+                self._restore(self._cfg(tmp), tmp, api)
 
     def test_a_partial_local_checkpoint_does_not_block_the_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "outputs" / "checkpoints" / "step_100000").mkdir(parents=True)   # no train_state.pkl
             api = self._api(lambda root: _write_state(Path(root) / "checkpoints" / "step_90000", 90000))
-            self._restore(self._cfg(), tmp, api)
+            self._restore(self._cfg(tmp), tmp, api)
             api.artifact.assert_called_once()
 
     def test_skips_when_a_loadable_local_checkpoint_exists(self):
         with tempfile.TemporaryDirectory() as tmp:
             _write_state(Path(tmp) / "outputs" / "checkpoints" / "step_100000", 100000)
             api = self._api(lambda root: None)
-            self._restore(self._cfg(), tmp, api)
+            self._restore(self._cfg(tmp), tmp, api)
             api.artifact.assert_not_called()
+
+
+    def test_refuses_when_the_trainer_reads_another_output_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = self._api(lambda root: None)
+            with self.assertRaises(ValueError):
+                self._restore(self._cfg(tmp, output_dir="/results/outputs"), tmp, api)
+            api.artifact.assert_not_called()
+
+    def test_an_interrupted_restore_is_redone_not_taken_for_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "outputs"
+            _write_state(out / "checkpoints" / "step_50000", 50000)        # a readable but partial seed
+            (out / ".restore_in_progress").write_text("x")
+            api = self._api(lambda root: _write_state(Path(root) / "checkpoints" / "step_90000", 90000))
+            self._restore(self._cfg(tmp), tmp, api)
+            api.artifact.assert_called_once()
+            self.assertFalse((out / ".restore_in_progress").exists())
+            self.assertFalse((out / "checkpoints" / "step_50000").exists())
+
+    def test_refuses_a_seed_that_early_stopped_while_early_stopping_is_on(self):
+        stopped = {"early_stopping": {"best": 0.6, "stale": 2, "stopped": True}}
+        with tempfile.TemporaryDirectory() as tmp:
+            api = self._api(lambda root: _write_state(Path(root) / "checkpoints" / "step_90000", 90000, stopped))
+            with self.assertRaises(ValueError):
+                self._restore(self._cfg(tmp, early_stopping={"enabled": True}), tmp, api)
+        with tempfile.TemporaryDirectory() as tmp:   # early stopping off: an extension trains on
+            api = self._api(lambda root: _write_state(Path(root) / "checkpoints" / "step_90000", 90000, stopped))
+            self._restore(self._cfg(tmp, early_stopping={"enabled": False}), tmp, api)
+
+    def test_reader_skips_a_sidecar_missing_a_field(self):
+        from model_trainers.checkpoint_resume import find_latest_resumable_state
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_state(Path(tmp) / "step_80000", 80000)
+            _write_state(Path(tmp) / "step_90000", 90000, drop="opt_state")
+            self.assertEqual(find_latest_resumable_state(tmp).steps_completed, 80000)
 
 
 if __name__ == "__main__":

@@ -566,6 +566,24 @@ def maybe_restore_checkpoint_from_wandb(
             "auto_resume=true and checkpoint_every_n_steps>0."
         )
 
+    # The trainers read checkpoints from model.output_dir: seeding any other directory would
+    # log success and train from step 0 (run_hpc sets it to <run_output_base>/outputs).
+    model_out = hydra_config.model.get("output_dir") if "model" in hydra_config else None
+    if model_out is None or Path(str(model_out)).resolve() != outputs_dir.resolve():
+        raise ValueError(
+            f"restore_from_run_id={run_id!r} requested, but model.output_dir={model_out!r} is not "
+            f"the directory being seeded ({outputs_dir}); the trainer would not find the checkpoint."
+        )
+
+    # A restore interrupted mid-download (e.g. a preemption) leaves this marker and possibly a
+    # readable but older or partial seed. Training never starts while the marker exists, so
+    # the checkpoints under it are seed, not progress: clear them and restore again.
+    marker = outputs_dir / ".restore_in_progress"
+    if marker.exists():
+        logger.warning("An earlier restore into %s did not finish; restoring again.", outputs_dir)
+        shutil.rmtree(checkpoints_dir, ignore_errors=True)
+        marker.unlink()
+
     # Preemption-restart guard: this run already has a LOADABLE checkpoint of its own
     # (it has made progress), so autoResume owns the state -- do NOT re-seed. A partial
     # step_* directory without a readable train_state.pkl does not count.
@@ -599,6 +617,7 @@ def maybe_restore_checkpoint_from_wandb(
         outputs_dir,
     )
     outputs_dir.mkdir(parents=True, exist_ok=True)
+    marker.write_text(f"{artifact_ref}\n")
     try:
         api = wandb.Api()
         artifact = api.artifact(artifact_ref, type="training-output")
@@ -619,6 +638,16 @@ def maybe_restore_checkpoint_from_wandb(
             "may not contain resumable state (needs checkpoint_every_n_steps>0 on the "
             "source run)."
         )
+    # A GRU source that early-stopped saved its stop decision; with early stopping still on,
+    # the trainer would resume straight into finalization and train no further steps.
+    es_on = bool((training.get("early_stopping") or {}).get("enabled", False))
+    if es_on and bool((state.loop_state.get("early_stopping") or {}).get("stopped", False)):
+        raise ValueError(
+            f"The seed from {artifact_ref!r} holds an early-stop decision and this run has early "
+            "stopping enabled, so it would not train past the source's last step. Set "
+            "model.training.early_stopping.enabled=false to extend it."
+        )
+    marker.unlink()
     logger.info(
         "Extend-later: restored %s; training will resume at step %d and skip warmup.",
         artifact_ref,
