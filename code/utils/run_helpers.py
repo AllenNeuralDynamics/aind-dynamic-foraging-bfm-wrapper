@@ -549,13 +549,30 @@ def maybe_restore_checkpoint_from_wandb(
     run_id = str(run_id).strip()
     outputs_dir = Path(run_output_base) / "outputs"
     checkpoints_dir = outputs_dir / "checkpoints"
+    # The trainers' own resume check (lazy import: analysis code imports run_helpers).
+    from model_trainers.checkpoint_resume import find_latest_resumable_state
 
-    # Preemption-restart guard: a local checkpoint already exists (this run has
-    # made progress), so autoResume owns the state -- do NOT re-seed.
-    if checkpoints_dir.is_dir() and any(checkpoints_dir.glob("step_*")):
+    # The trainers load checkpoint state only when auto_resume is on and checkpoints are
+    # written (gru_trainer / disrnn_trainer: ``auto_resume and checkpoint_every_n_steps > 0``,
+    # same defaults). Otherwise a seeded checkpoint is never read and the run would train
+    # from step 0 after a "successful" restore: refuse before downloading (wrapper #144).
+    training = hydra_config.model.training
+    auto_resume = bool(training.get("auto_resume", True))
+    every = int(training.get("checkpoint_every_n_steps", 0) or 0)
+    if not auto_resume or every <= 0:
+        raise ValueError(
+            f"restore_from_run_id={run_id!r} requested, but this run would never resume from "
+            f"it (auto_resume={auto_resume}, checkpoint_every_n_steps={every}); set "
+            "auto_resume=true and checkpoint_every_n_steps>0."
+        )
+
+    # Preemption-restart guard: this run already has a LOADABLE checkpoint of its own
+    # (it has made progress), so autoResume owns the state -- do NOT re-seed. A partial
+    # step_* directory without a readable train_state.pkl does not count.
+    if find_latest_resumable_state(checkpoints_dir) is not None:
         logger.info(
-            "restore_from_run_id=%s requested, but local checkpoints already "
-            "exist at %s -- skipping restore (autoResume owns the state).",
+            "restore_from_run_id=%s requested, but a resumable local checkpoint already "
+            "exists under %s -- skipping restore (autoResume owns the state).",
             run_id,
             checkpoints_dir,
         )
@@ -594,17 +611,16 @@ def maybe_restore_checkpoint_from_wandb(
             "that wandb.entity/project match the source project."
         ) from exc
 
-    steps = sorted(checkpoints_dir.glob("step_*")) if checkpoints_dir.is_dir() else []
-    if not steps:
+    state = find_latest_resumable_state(checkpoints_dir)
+    if state is None:
         raise RuntimeError(
-            f"Extend-later restore downloaded {artifact_ref!r} but found no "
-            f"checkpoints/step_* under {outputs_dir}. The source artifact may not "
-            "contain resumable state (needs checkpoint_every_n_steps>0 on the "
+            f"Extend-later restore downloaded {artifact_ref!r} but found no loadable "
+            f"checkpoints/step_*/train_state.pkl under {outputs_dir}. The source artifact "
+            "may not contain resumable state (needs checkpoint_every_n_steps>0 on the "
             "source run)."
         )
     logger.info(
-        "Extend-later: restored %d checkpoint(s); latest=%s. Training will "
-        "resume from it and skip warmup.",
-        len(steps),
-        steps[-1].name,
+        "Extend-later: restored %s; training will resume at step %d and skip warmup.",
+        artifact_ref,
+        state.steps_completed,
     )

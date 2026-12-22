@@ -2,13 +2,15 @@
 
 422bb4a dropped the only call of ``maybe_restore_checkpoint_from_wandb`` from ``run_hpc.main``, so
 ``restore_from_run_id`` was silently ignored and "extended" runs trained from step 0. The first test
-fails if the call goes missing again; the others pin what the helper does with and without a local
-checkpoint.
+fails if the call goes missing again or stops covering every run; the others pin what the helper
+does: refuse a restore the trainer would never read, seed a loadable checkpoint, and skip only when
+the run already has a loadable checkpoint of its own.
 """
 
 from __future__ import annotations
 
 import ast
+import pickle
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,45 +30,87 @@ except ModuleNotFoundError as exc:  # pragma: no cover - environment dependent
     IMPORT_ERROR = exc
 
 
+def _write_state(step_dir: Path, step: int) -> None:
+    """A loadable train_state.pkl, as checkpoint_resume.save_train_state writes it."""
+    step_dir.mkdir(parents=True, exist_ok=True)
+    with (step_dir / "train_state.pkl").open("wb") as handle:
+        pickle.dump({"steps_completed": step, "params": {}, "opt_state": {}, "random_key": 0}, handle)
+
+
 class TestRunHpcCallsRestore(unittest.TestCase):
-    def test_main_calls_the_restore_before_training(self):
+    def test_main_calls_the_restore_for_every_run_before_training(self):
         tree = ast.parse((CODE / "run_hpc.py").read_text())
         main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
-        calls = [n for n in ast.walk(main) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
-        restore = [c for c in calls if c.func.id == "maybe_restore_checkpoint_from_wandb"]
-        train = [c for c in calls if c.func.id == "run_training"]
-        self.assertEqual(len(restore), 1, "run_hpc.main must call maybe_restore_checkpoint_from_wandb once")
-        self.assertEqual([a.id for a in restore[0].args], ["hydra_config", "run_output_base"])
-        self.assertTrue(train and restore[0].lineno < train[0].lineno, "the restore must run before training")
+        # A top-level statement of main, so it runs on every path (not inside the resumable branch).
+        top = [s for s in main.body if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
+               and isinstance(s.value.func, ast.Name) and s.value.func.id == "maybe_restore_checkpoint_from_wandb"]
+        self.assertEqual(len(top), 1, "run_hpc.main must call maybe_restore_checkpoint_from_wandb once, at top level")
+        restore = top[0].value
+        self.assertEqual([a.id for a in restore.args], ["hydra_config", "run_output_base"])
+        train = [n for n in ast.walk(main) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                 and n.func.id == "run_training"]
+        self.assertEqual(len(train), 1)
+        self.assertLess(restore.lineno, train[0].lineno, "the restore must run before training")
+        # Training reads the same output base the restore seeded.
+        out = next(k.value for k in train[0].keywords if k.arg == "run_output_dir")
+        self.assertEqual(ast.unparse(out), "str(run_output_base)")
 
 
 @unittest.skipUnless(DEPS, f"run helper dependencies unavailable: {IMPORT_ERROR}")
 class TestRestoreHelper(unittest.TestCase):
-    def _cfg(self):
+    def _cfg(self, **training):
         return OmegaConf.create({
             "wandb": {"entity": "NeuralDynamics", "project": "proj"},
-            "model": {"type": "gru", "training": {"restore_from_run_id": "src-run"}},
+            "model": {"type": "gru", "training": {"restore_from_run_id": "src-run", "auto_resume": True,
+                                                  "checkpoint_every_n_steps": 10000, **training}},
         })
 
-    def test_seeds_checkpoints_from_the_source_artifact(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            artifact = mock.Mock()
-            artifact.download.side_effect = lambda root: (Path(root) / "checkpoints" / "step_90000").mkdir(parents=True)
-            api = mock.Mock()
-            api.artifact.return_value = artifact
-            with mock.patch.object(run_helpers.wandb, "Api", return_value=api), \
-                    mock.patch.object(run_helpers, "get_env", return_value=None):
-                run_helpers.maybe_restore_checkpoint_from_wandb(self._cfg(), tmp)
-            api.artifact.assert_called_once_with("NeuralDynamics/proj/gru-output-src-run:latest", type="training-output")
-            self.assertTrue((Path(tmp) / "outputs" / "checkpoints" / "step_90000").is_dir())
+    def _api(self, download):
+        artifact = mock.Mock()
+        artifact.download.side_effect = download
+        api = mock.Mock()
+        api.artifact.return_value = artifact
+        return api
 
-    def test_skips_when_a_local_checkpoint_exists(self):
+    def _restore(self, cfg, base, api):
+        with mock.patch.object(run_helpers.wandb, "Api", return_value=api), \
+                mock.patch.object(run_helpers, "get_env", return_value=None):
+            run_helpers.maybe_restore_checkpoint_from_wandb(cfg, base)
+
+    def test_seeds_a_loadable_checkpoint_from_the_source_artifact(self):
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "outputs" / "checkpoints" / "step_100000").mkdir(parents=True)
-            with mock.patch.object(run_helpers.wandb, "Api") as api, \
-                    mock.patch.object(run_helpers, "get_env", return_value=None):
-                run_helpers.maybe_restore_checkpoint_from_wandb(self._cfg(), tmp)
-            api.assert_not_called()
+            api = self._api(lambda root: _write_state(Path(root) / "checkpoints" / "step_90000", 90000))
+            self._restore(self._cfg(), tmp, api)
+            api.artifact.assert_called_once_with("NeuralDynamics/proj/gru-output-src-run:latest", type="training-output")
+            self.assertTrue((Path(tmp) / "outputs" / "checkpoints" / "step_90000" / "train_state.pkl").is_file())
+
+    def test_refuses_when_the_run_would_never_resume(self):
+        for training in ({"auto_resume": False}, {"checkpoint_every_n_steps": 0}):
+            with self.subTest(**training), tempfile.TemporaryDirectory() as tmp:
+                api = self._api(lambda root: None)
+                with self.assertRaises(ValueError):
+                    self._restore(self._cfg(**training), tmp, api)
+                api.artifact.assert_not_called()
+
+    def test_fails_when_the_download_has_no_loadable_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = self._api(lambda root: (Path(root) / "checkpoints" / "step_90000").mkdir(parents=True))
+            with self.assertRaises(RuntimeError):
+                self._restore(self._cfg(), tmp, api)
+
+    def test_a_partial_local_checkpoint_does_not_block_the_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "outputs" / "checkpoints" / "step_100000").mkdir(parents=True)   # no train_state.pkl
+            api = self._api(lambda root: _write_state(Path(root) / "checkpoints" / "step_90000", 90000))
+            self._restore(self._cfg(), tmp, api)
+            api.artifact.assert_called_once()
+
+    def test_skips_when_a_loadable_local_checkpoint_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_state(Path(tmp) / "outputs" / "checkpoints" / "step_100000", 100000)
+            api = self._api(lambda root: None)
+            self._restore(self._cfg(), tmp, api)
+            api.artifact.assert_not_called()
 
 
 if __name__ == "__main__":
