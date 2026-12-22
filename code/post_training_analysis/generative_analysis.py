@@ -5459,6 +5459,17 @@ def _restore_model_runner(resolved_run: ResolvedModelRun):
                 architecture["session_delta_hidden_size"] = run_architecture[
                     "session_delta_hidden_size"
                 ]
+        session_number_by_subject_index = None
+        if session_conditioning_enabled:
+            multisubject_mod = importlib.import_module("utils.multisubject")
+            session_number_by_subject_index = (
+                multisubject_mod.session_number_by_subject_index_from_session_context(
+                    multisubject_mod.load_session_context_map(
+                        resolved_run.session_context_map_path
+                    ),
+                    n_subjects=len(subject_id_to_index),
+                )
+            )
         make_network = make_gru_network(
             hidden_size=int(architecture["hidden_size"]),
             output_size=output_size,
@@ -5498,6 +5509,7 @@ def _restore_model_runner(resolved_run: ResolvedModelRun):
                 if session_conditioning_enabled
                 else None
             ),
+            session_number_by_subject_index=session_number_by_subject_index,
         )
         n_actions = int(output_size)
     else:

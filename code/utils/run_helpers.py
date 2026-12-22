@@ -543,19 +543,62 @@ def maybe_restore_checkpoint_from_wandb(
             run_id = hydra_config.model.training.get("restore_from_run_id")
         except Exception:  # noqa: BLE001
             run_id = None
+    outputs_dir = Path(run_output_base) / "outputs"
+    checkpoints_dir = outputs_dir / "checkpoints"
+    # Written before a restore downloads and removed only once the seed is validated.
+    marker = outputs_dir / ".restore_in_progress"
     if not run_id:
+        if marker.exists():
+            # A relaunch without the restore id would resume from a partial download.
+            raise RuntimeError(
+                f"An earlier restore into {outputs_dir} did not finish ({marker} exists). Relaunch "
+                "with the same restore_from_run_id to restore again, or use a fresh output directory."
+            )
         return  # extend-later not requested; normal fresh run
 
     run_id = str(run_id).strip()
-    outputs_dir = Path(run_output_base) / "outputs"
-    checkpoints_dir = outputs_dir / "checkpoints"
+    # The trainers' own resume check (lazy import: analysis code imports run_helpers).
+    from model_trainers.checkpoint_resume import find_latest_resumable_state
 
-    # Preemption-restart guard: a local checkpoint already exists (this run has
-    # made progress), so autoResume owns the state -- do NOT re-seed.
-    if checkpoints_dir.is_dir() and any(checkpoints_dir.glob("step_*")):
+    # The trainers load checkpoint state only when auto_resume is on and checkpoints are
+    # written (gru_trainer / disrnn_trainer: ``auto_resume and checkpoint_every_n_steps > 0``,
+    # same defaults). Otherwise a seeded checkpoint is never read and the run would train
+    # from step 0 after a "successful" restore: refuse before downloading (wrapper #144).
+    training = hydra_config.model.training
+    auto_resume = bool(training.get("auto_resume", True))
+    every = int(training.get("checkpoint_every_n_steps", 0) or 0)
+    if not auto_resume or every <= 0:
+        raise ValueError(
+            f"restore_from_run_id={run_id!r} requested, but this run would never resume from "
+            f"it (auto_resume={auto_resume}, checkpoint_every_n_steps={every}); set "
+            "auto_resume=true and checkpoint_every_n_steps>0."
+        )
+
+    # The trainers read checkpoints from model.output_dir: seeding any other directory would
+    # log success and train from step 0 (run_hpc sets it to <run_output_base>/outputs).
+    model_out = hydra_config.model.get("output_dir") if "model" in hydra_config else None
+    if model_out is None or Path(str(model_out)).resolve() != outputs_dir.resolve():
+        raise ValueError(
+            f"restore_from_run_id={run_id!r} requested, but model.output_dir={model_out!r} is not "
+            f"the directory being seeded ({outputs_dir}); the trainer would not find the checkpoint."
+        )
+
+    # A restore interrupted mid-download (e.g. a preemption) leaves the marker and possibly a
+    # readable but older or partial seed. Training never starts while the marker exists, so
+    # the checkpoints under it are seed, not progress: clear them (a failure to clear raises)
+    # and restore again. The marker stays until the new download passes validation.
+    if marker.exists():
+        logger.warning("An earlier restore into %s did not finish; restoring again.", outputs_dir)
+        if checkpoints_dir.exists():
+            shutil.rmtree(checkpoints_dir)
+
+    # Preemption-restart guard: this run already has a LOADABLE checkpoint of its own
+    # (it has made progress), so autoResume owns the state -- do NOT re-seed. A partial
+    # step_* directory without a readable train_state.pkl does not count.
+    if not marker.exists() and find_latest_resumable_state(checkpoints_dir) is not None:
         logger.info(
-            "restore_from_run_id=%s requested, but local checkpoints already "
-            "exist at %s -- skipping restore (autoResume owns the state).",
+            "restore_from_run_id=%s requested, but a resumable local checkpoint already "
+            "exists under %s -- skipping restore (autoResume owns the state).",
             run_id,
             checkpoints_dir,
         )
@@ -582,10 +625,17 @@ def maybe_restore_checkpoint_from_wandb(
         outputs_dir,
     )
     outputs_dir.mkdir(parents=True, exist_ok=True)
+    marker.write_text(f"{artifact_ref}\n")
+    # Download into a staging directory and publish ONLY checkpoints/: the source run's
+    # top-level outputs (e.g. output_df.csv) must not ride along into this run's directory,
+    # which the trainer uploads as its own artifact at the end.
+    staging = outputs_dir / ".restore_staging"
+    if staging.exists():
+        shutil.rmtree(staging)
     try:
         api = wandb.Api()
         artifact = api.artifact(artifact_ref, type="training-output")
-        artifact.download(root=str(outputs_dir))
+        artifact.download(root=str(staging))
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(
             f"Extend-later restore FAILED for artifact {artifact_ref!r}: {exc}. "
@@ -594,17 +644,35 @@ def maybe_restore_checkpoint_from_wandb(
             "that wandb.entity/project match the source project."
         ) from exc
 
-    steps = sorted(checkpoints_dir.glob("step_*")) if checkpoints_dir.is_dir() else []
-    if not steps:
+    state = find_latest_resumable_state(staging / "checkpoints")
+    if state is None:
         raise RuntimeError(
-            f"Extend-later restore downloaded {artifact_ref!r} but found no "
-            f"checkpoints/step_* under {outputs_dir}. The source artifact may not "
-            "contain resumable state (needs checkpoint_every_n_steps>0 on the "
+            f"Extend-later restore downloaded {artifact_ref!r} but found no loadable "
+            f"checkpoints/step_*/train_state.pkl in it. The source artifact "
+            "may not contain resumable state (needs checkpoint_every_n_steps>0 on the "
             "source run)."
         )
+    # A GRU source that early-stopped saved its stop decision; with early stopping still on,
+    # the trainer would resume straight into finalization and train no further steps.
+    es_on = bool((training.get("early_stopping") or {}).get("enabled", False))
+    if es_on and bool((state.loop_state.get("early_stopping") or {}).get("stopped", False)):
+        raise ValueError(
+            f"The seed from {artifact_ref!r} holds an early-stop decision and this run has early "
+            "stopping enabled, so it would not train past the source's last step. Set "
+            "model.training.early_stopping.enabled=false to extend it."
+        )
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    for item in sorted((staging / "checkpoints").iterdir()):
+        target = checkpoints_dir / item.name
+        if target.is_dir():
+            shutil.rmtree(target)
+        elif target.exists():
+            target.unlink()
+        shutil.move(str(item), str(target))
+    shutil.rmtree(staging)
+    marker.unlink()
     logger.info(
-        "Extend-later: restored %d checkpoint(s); latest=%s. Training will "
-        "resume from it and skip warmup.",
-        len(steps),
-        steps[-1].name,
+        "Extend-later: restored %s; training will resume at step %d and skip warmup.",
+        artifact_ref,
+        state.steps_completed,
     )

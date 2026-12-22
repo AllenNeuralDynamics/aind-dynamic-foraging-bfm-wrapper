@@ -11,6 +11,8 @@ import numpy as np
 import pandas as pd
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
+from models.session_conditioning import SESSION_NUMBER_LOG_BASE, pad_session_number_table
+
 SUBJECT_MODULE_KEY = "multisubject_dis_rnn"
 GRU_SUBJECT_MODULE_KEY = "multisubject_gru"
 SUBJECT_TABLE_KEY = "subject_embeddings"
@@ -301,6 +303,26 @@ def ordered_session_context_rows(
     return sorted(normalized_rows, key=lambda row: int(row["subject_index"]))
 
 
+def session_number_by_subject_index_from_session_context(
+    session_context: Mapping[str, Any],
+    *,
+    n_subjects: int,
+) -> list[list[int]] | None:
+    """Return each subject index's ``ordered_session_numbers`` (session-day numbers k).
+
+    None unless every subject index in ``range(n_subjects)`` has a row that carries them
+    (a session context saved before the loader added them has none).
+    """
+    table: list[list[int] | None] = [None] * int(n_subjects)
+    for row in ordered_session_context_rows(session_context):
+        if row.get("ordered_session_numbers") is None:
+            return None
+        table[int(row["subject_index"])] = [int(value) for value in row["ordered_session_numbers"]]
+    if any(row is None for row in table):
+        return None
+    return table
+
+
 def ordered_session_ids_from_session_context(
     session_context: Mapping[str, Any],
 ) -> list[str]:
@@ -473,6 +495,7 @@ def _build_session_feature_array(
     session_max_index_by_subject_index: Sequence[int],
     encoding_type: str,
     fourier_k: int,
+    session_number_by_subject_index: Sequence[Sequence[int]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     safe_subject_indices = np.where(subject_indices >= 0, subject_indices, 0).astype(int)
     session_max = np.asarray(session_max_index_by_subject_index, dtype=int)
@@ -487,6 +510,18 @@ def _build_session_feature_array(
         ks = np.arange(1, int(fourier_k) + 1, dtype=float)
         angles = 2.0 * np.pi * phase[:, None] * ks[None, :]
         session_feat = np.concatenate((np.sin(angles), np.cos(angles)), axis=1)
+    elif encoding_type == "log_session_number":
+        # Same lookup and scale as models.session_conditioning.build_session_feat.
+        if session_number_by_subject_index is None:
+            raise ValueError("log_session_number encoding requires session_number_by_subject_index.")
+        table = pad_session_number_table(session_number_by_subject_index)
+        safe_session_columns = np.clip(session_indices.astype(int) - 1, 0, table.shape[1] - 1)
+        session_number = table[safe_subject_indices, safe_session_columns]
+        valid_session_mask = np.logical_and(valid_session_mask, session_number >= 1)
+        bounded_session_number = np.maximum(session_number.astype(float), 1.0)
+        session_feat = (np.log1p(bounded_session_number) / np.log(SESSION_NUMBER_LOG_BASE))[
+            :, None
+        ]
     else:
         raise ValueError(f"Unsupported session_encoding_type={encoding_type!r}.")
 
@@ -508,6 +543,7 @@ def compute_session_conditioned_context_dataframe(
     train_session_ids: Sequence[Any] | None = None,
     eval_session_ids: Sequence[Any] | None = None,
     selected_subject_indices: Sequence[int] | int | None = None,
+    session_number_by_subject_index: Sequence[Sequence[int]] | None = None,
 ) -> pd.DataFrame:
     """Reconstruct subject+delta context embeddings for selected subjects across sessions."""
     encoding_type = str(session_encoding_type).strip().lower()
@@ -623,6 +659,7 @@ def compute_session_conditioned_context_dataframe(
             session_max_index_by_subject_index=session_max,
             encoding_type=encoding_type,
             fourier_k=int(session_fourier_k),
+            session_number_by_subject_index=session_number_by_subject_index,
         )
 
         subject_embedding = np.asarray(subject_embeddings[int(subject_index)], dtype=float)

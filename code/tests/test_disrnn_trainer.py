@@ -548,6 +548,96 @@ class TestDisrnnTrainer(unittest.TestCase):
                 "resumed params diverged from the uninterrupted run",
             )
 
+    def test_resume_keeps_checkpoint_index(self):
+        """A resumed run keeps every checkpoint in index.json, so best_eval can still pick
+        one written before the resume (wrapper #141: the records used to start empty)."""
+
+        def make_trainer(output_dir: Path) -> DisrnnTrainer:
+            return DisrnnTrainer(
+                architecture={
+                    "latent_size": 4,
+                    "update_net_n_units_per_layer": 8,
+                    "update_net_n_layers": 2,
+                    "choice_net_n_units_per_layer": 4,
+                    "choice_net_n_layers": 1,
+                    "activation": "leaky_relu",
+                },
+                penalties={
+                    "latent_penalty": 1e-3,
+                    "choice_net_latent_penalty": 1e-3,
+                    "update_net_obs_penalty": 1e-3,
+                    "update_net_latent_penalty": 1e-3,
+                },
+                training={
+                    "lr": 1e-3,
+                    "n_steps": 6,
+                    "n_warmup_steps": 1,
+                    "loss": "penalized_categorical",
+                    "loss_param": 1.0,
+                    "max_grad_norm": 1.0,
+                    "checkpoint_every_n_steps": 2,
+                    "checkpoint_plot_split_examples_every_n": 0,
+                    "checkpoint_save_output_df_every_n": 2,
+                    "checkpoint_eval_on_eval_split": True,
+                    "checkpoint_eval_on_train_split": False,
+                    "checkpoint_log_eval_to_wandb": False,
+                    "checkpoint_log_train_to_wandb": False,
+                    "checkpoint_log_split_examples_to_wandb": False,
+                    "checkpoint_run_heldout_eval": False,
+                    "checkpoint_plot_choice_rule": False,
+                    "checkpoint_plot_update_rules": False,
+                    "initialization_eval_before_warmup": False,
+                    "initialization_eval_after_warmup": False,
+                    "plot_choice_rule": False,
+                    "plot_update_rules": False,
+                    "save_output_df": False,
+                },
+                output_dir=str(output_dir),
+                seed=42,
+            )
+
+        source_dir = Path(tempfile.mkdtemp(prefix="resume_index_src_"))
+        output_dir = Path(tempfile.mkdtemp(prefix="resume_index_"))
+        self.addCleanup(shutil.rmtree, source_dir, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, output_dir, ignore_errors=True)
+
+        uninterrupted = make_trainer(source_dir).fit(self.bundle)
+        self.assertEqual([c["step"] for c in uninterrupted["checkpoints"]], [2, 4, 6])
+
+        # Preempted right after the step-4 checkpoint: step 6 and the final outputs never
+        # existed. The checkpoints are resumed in another output dir, as restore_from_run_id
+        # does, so the restored params paths must point there, not at the source run.
+        shutil.copytree(source_dir / "checkpoints", output_dir / "checkpoints")
+        shutil.rmtree(output_dir / "checkpoints" / "step_6")
+        (output_dir / "checkpoints" / "index.json").unlink()
+
+        with self.assertLogs("model_trainers.disrnn_trainer", level="INFO") as resume_logs:
+            make_trainer(output_dir).fit(self.bundle)
+        self.assertTrue(any("Resuming" in line for line in resume_logs.output))
+
+        index = json.loads((output_dir / "checkpoints" / "index.json").read_text())
+        self.assertEqual([c["step"] for c in index["checkpoints"]], [2, 4, 6])
+        self.assertEqual(
+            [c["params_path"] for c in index["checkpoints"]],
+            [
+                str(output_dir / "checkpoints" / f"step_{step}" / "params.json")
+                for step in (2, 4, 6)
+            ],
+        )
+        self.assertEqual(
+            [c["output_df_path"] for c in index["checkpoints"]],
+            [
+                str(output_dir / "checkpoints" / f"step_{step}" / "output_df.csv")
+                for step in (2, 4, 6)
+            ],
+        )
+        self.assertNotIn(str(source_dir), json.dumps(index))
+        np.testing.assert_allclose(
+            [c["eval_likelihood"] for c in index["checkpoints"]],
+            [c["eval_likelihood"] for c in uninterrupted["checkpoints"]],
+            atol=1e-6,
+        )
+
     def test_checkpointed_session_curriculum_uses_last_applied_step_for_snapshots(self):
         trainer = DisrnnTrainer(
             architecture={
