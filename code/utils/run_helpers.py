@@ -543,12 +543,20 @@ def maybe_restore_checkpoint_from_wandb(
             run_id = hydra_config.model.training.get("restore_from_run_id")
         except Exception:  # noqa: BLE001
             run_id = None
+    outputs_dir = Path(run_output_base) / "outputs"
+    checkpoints_dir = outputs_dir / "checkpoints"
+    # Written before a restore downloads and removed only once the seed is validated.
+    marker = outputs_dir / ".restore_in_progress"
     if not run_id:
+        if marker.exists():
+            # A relaunch without the restore id would resume from a partial download.
+            raise RuntimeError(
+                f"An earlier restore into {outputs_dir} did not finish ({marker} exists). Relaunch "
+                "with the same restore_from_run_id to restore again, or use a fresh output directory."
+            )
         return  # extend-later not requested; normal fresh run
 
     run_id = str(run_id).strip()
-    outputs_dir = Path(run_output_base) / "outputs"
-    checkpoints_dir = outputs_dir / "checkpoints"
     # The trainers' own resume check (lazy import: analysis code imports run_helpers).
     from model_trainers.checkpoint_resume import find_latest_resumable_state
 
@@ -575,19 +583,19 @@ def maybe_restore_checkpoint_from_wandb(
             f"the directory being seeded ({outputs_dir}); the trainer would not find the checkpoint."
         )
 
-    # A restore interrupted mid-download (e.g. a preemption) leaves this marker and possibly a
+    # A restore interrupted mid-download (e.g. a preemption) leaves the marker and possibly a
     # readable but older or partial seed. Training never starts while the marker exists, so
-    # the checkpoints under it are seed, not progress: clear them and restore again.
-    marker = outputs_dir / ".restore_in_progress"
+    # the checkpoints under it are seed, not progress: clear them (a failure to clear raises)
+    # and restore again. The marker stays until the new download passes validation.
     if marker.exists():
         logger.warning("An earlier restore into %s did not finish; restoring again.", outputs_dir)
-        shutil.rmtree(checkpoints_dir, ignore_errors=True)
-        marker.unlink()
+        if checkpoints_dir.exists():
+            shutil.rmtree(checkpoints_dir)
 
     # Preemption-restart guard: this run already has a LOADABLE checkpoint of its own
     # (it has made progress), so autoResume owns the state -- do NOT re-seed. A partial
     # step_* directory without a readable train_state.pkl does not count.
-    if find_latest_resumable_state(checkpoints_dir) is not None:
+    if not marker.exists() and find_latest_resumable_state(checkpoints_dir) is not None:
         logger.info(
             "restore_from_run_id=%s requested, but a resumable local checkpoint already "
             "exists under %s -- skipping restore (autoResume owns the state).",

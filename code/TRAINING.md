@@ -807,7 +807,8 @@ environment.
   the download. It refuses a run whose `model.output_dir` is not the seeded directory, and a seed whose
   saved early-stop decision would end a run that still has early stopping on (set
   `early_stopping.enabled=false` to extend). A restore interrupted mid-download leaves
-  `outputs/.restore_in_progress`; the next start clears that seed and restores again.
+  `outputs/.restore_in_progress` until a new download passes validation; the next start with the same
+  restore id clears that seed and restores again, and a start without one refuses to train on it.
   `find_latest_resumable_state` now also skips a sidecar that decodes but lacks a required field.
 
 ### 2026-12-14

@@ -135,6 +135,26 @@ class TestRestoreHelper(unittest.TestCase):
             self.assertFalse((out / ".restore_in_progress").exists())
             self.assertFalse((out / "checkpoints" / "step_50000").exists())
 
+    def test_a_relaunch_without_the_restore_id_refuses_a_partial_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "outputs"
+            _write_state(out / "checkpoints" / "step_50000", 50000)
+            (out / ".restore_in_progress").write_text("x")
+            cfg = self._cfg(tmp)
+            cfg.model.training.restore_from_run_id = None
+            with self.assertRaises(RuntimeError):
+                self._restore(cfg, tmp, self._api(lambda root: None))
+
+    def test_a_failed_redownload_keeps_the_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "outputs"
+            _write_state(out / "checkpoints" / "step_50000", 50000)
+            (out / ".restore_in_progress").write_text("x")
+            api = self._api(lambda root: (Path(root) / "checkpoints" / "step_90000").mkdir(parents=True))  # no state
+            with self.assertRaises(RuntimeError):
+                self._restore(self._cfg(tmp), tmp, api)
+            self.assertTrue((out / ".restore_in_progress").exists())
+
     def test_refuses_a_seed_that_early_stopped_while_early_stopping_is_on(self):
         stopped = {"early_stopping": {"best": 0.6, "stale": 2, "stopped": True}}
         with tempfile.TemporaryDirectory() as tmp:
