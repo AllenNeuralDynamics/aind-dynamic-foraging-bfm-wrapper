@@ -26,6 +26,7 @@ from utils.run_helpers import (
     copy_inputs_for_run,
     copy_run_to_wandb,
     dispatcher_repo_dir,
+    maybe_restore_checkpoint_from_wandb,
     save_resolved_config,
     start_wandb_run,
 )
@@ -109,6 +110,14 @@ def main(hydra_config: DictConfig) -> None:
     if hasattr(hydra_config, "model") and "output_dir" in hydra_config.model:
         hydra_config.model.output_dir = str(run_output_base / "outputs")
         logger.info("Model output_dir set to %s", hydra_config.model.output_dir)
+
+    # Extend-later: if training.restore_from_run_id (or BFM_RESTORE_FROM_RUN_ID) is set,
+    # seed this run's outputs/ from that finished run's W&B checkpoint artifact so the
+    # trainer continues from it (skips warmup) instead of starting fresh. Trainer-agnostic;
+    # a no-op when not requested; only seeds when no local checkpoint exists yet
+    # (preemption-restart safe). See the run_helpers docstring. The call was dropped by
+    # 422bb4a (2026-07-05) and restore_from_run_id was silently ignored until #144.
+    maybe_restore_checkpoint_from_wandb(hydra_config, run_output_base)
 
     # Ground-truth params table -> the PER-RUN output dir (same dir the trainer
     # uploads to W&B as the training-output artifact). This (a) avoids the

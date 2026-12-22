@@ -796,6 +796,13 @@ environment.
 
 > Add a dated entry (newest first) whenever you add or change a feature.
 
+### 2026-12-22
+- **Extend-later restore works again (#144).** `run_hpc.py` calls
+  `maybe_restore_checkpoint_from_wandb` again before training. Commit 422bb4a (2026-07-05) had dropped
+  the call, so from then until this fix `restore_from_run_id` / `BFM_RESTORE_FROM_RUN_ID` was silently
+  ignored and an "extended" run trained from step 0. `tests/test_run_hpc_restore.py` fails if the call
+  goes missing again.
+
 ### 2026-12-14
 - **`session_encoding_type: log_session_number`** (#138): a GRU session clock from the mouse's
   real session-day number k in the session table, feature `log(1 + k) / log(101)`; no per-mouse
