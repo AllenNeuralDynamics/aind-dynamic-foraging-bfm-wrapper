@@ -81,12 +81,19 @@ class TestRestoreHelper(unittest.TestCase):
                 mock.patch.object(run_helpers, "get_env", return_value=None):
             run_helpers.maybe_restore_checkpoint_from_wandb(cfg, base)
 
-    def test_seeds_a_loadable_checkpoint_from_the_source_artifact(self):
+    def test_seeds_only_the_checkpoints_from_the_source_artifact(self):
+        def download(root):
+            _write_state(Path(root) / "checkpoints" / "step_90000", 90000)
+            (Path(root) / "output_df.csv").write_text("source predictions")   # must not ride along
         with tempfile.TemporaryDirectory() as tmp:
-            api = self._api(lambda root: _write_state(Path(root) / "checkpoints" / "step_90000", 90000))
+            api = self._api(download)
             self._restore(self._cfg(tmp), tmp, api)
             api.artifact.assert_called_once_with("NeuralDynamics/proj/gru-output-src-run:latest", type="training-output")
-            self.assertTrue((Path(tmp) / "outputs" / "checkpoints" / "step_90000" / "train_state.pkl").is_file())
+            out = Path(tmp) / "outputs"
+            self.assertTrue((out / "checkpoints" / "step_90000" / "train_state.pkl").is_file())
+            self.assertFalse((out / "output_df.csv").exists())
+            self.assertFalse((out / ".restore_staging").exists())
+            self.assertFalse((out / ".restore_in_progress").exists())
 
     def test_refuses_when_the_run_would_never_resume(self):
         for training in ({"auto_resume": False}, {"checkpoint_every_n_steps": 0}):

@@ -809,6 +809,8 @@ environment.
   `early_stopping.enabled=false` to extend). A restore interrupted mid-download leaves
   `outputs/.restore_in_progress` until a new download passes validation; the next start with the same
   restore id clears that seed and restores again, and a start without one refuses to train on it.
+  Only the source's `checkpoints/` are published into the run (downloaded via a staging directory), so
+  the source's final outputs never ride along into the extension's artifact.
   `find_latest_resumable_state` now also skips a sidecar that decodes but lacks a required field.
 
 ### 2026-12-14

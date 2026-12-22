@@ -626,10 +626,16 @@ def maybe_restore_checkpoint_from_wandb(
     )
     outputs_dir.mkdir(parents=True, exist_ok=True)
     marker.write_text(f"{artifact_ref}\n")
+    # Download into a staging directory and publish ONLY checkpoints/: the source run's
+    # top-level outputs (e.g. output_df.csv) must not ride along into this run's directory,
+    # which the trainer uploads as its own artifact at the end.
+    staging = outputs_dir / ".restore_staging"
+    if staging.exists():
+        shutil.rmtree(staging)
     try:
         api = wandb.Api()
         artifact = api.artifact(artifact_ref, type="training-output")
-        artifact.download(root=str(outputs_dir))
+        artifact.download(root=str(staging))
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(
             f"Extend-later restore FAILED for artifact {artifact_ref!r}: {exc}. "
@@ -638,11 +644,11 @@ def maybe_restore_checkpoint_from_wandb(
             "that wandb.entity/project match the source project."
         ) from exc
 
-    state = find_latest_resumable_state(checkpoints_dir)
+    state = find_latest_resumable_state(staging / "checkpoints")
     if state is None:
         raise RuntimeError(
             f"Extend-later restore downloaded {artifact_ref!r} but found no loadable "
-            f"checkpoints/step_*/train_state.pkl under {outputs_dir}. The source artifact "
+            f"checkpoints/step_*/train_state.pkl in it. The source artifact "
             "may not contain resumable state (needs checkpoint_every_n_steps>0 on the "
             "source run)."
         )
@@ -655,6 +661,15 @@ def maybe_restore_checkpoint_from_wandb(
             "stopping enabled, so it would not train past the source's last step. Set "
             "model.training.early_stopping.enabled=false to extend it."
         )
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    for item in sorted((staging / "checkpoints").iterdir()):
+        target = checkpoints_dir / item.name
+        if target.is_dir():
+            shutil.rmtree(target)
+        elif target.exists():
+            target.unlink()
+        shutil.move(str(item), str(target))
+    shutil.rmtree(staging)
     marker.unlink()
     logger.info(
         "Extend-later: restored %s; training will resume at step %d and skip warmup.",
