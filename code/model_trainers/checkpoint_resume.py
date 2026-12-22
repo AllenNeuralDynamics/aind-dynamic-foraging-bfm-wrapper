@@ -160,15 +160,19 @@ def find_latest_resumable_state(
         try:
             with state_path.open("rb") as handle:
                 payload = pickle.load(handle)
+            # Required fields are read inside the handler too, so a sidecar that decodes but
+            # lacks a field is skipped like an unreadable one and an older step is tried.
+            steps_completed = int(payload["steps_completed"])
+            params, opt_state, random_key = payload["params"], payload["opt_state"], payload["random_key"]
         except Exception as exc:
             logger.warning("Skipping unreadable checkpoint state %s: %s", state_path, exc)
             continue
         logger.info("Resuming from checkpoint %s (step %s)", state_path, step)
         return ResumeState(
-            steps_completed=int(payload["steps_completed"]),
-            params=_to_device_arrays(payload["params"]),
-            opt_state=_to_device_arrays(payload["opt_state"]),
-            random_key=_to_device_arrays(payload["random_key"]),
+            steps_completed=steps_completed,
+            params=_to_device_arrays(params),
+            opt_state=_to_device_arrays(opt_state),
+            random_key=_to_device_arrays(random_key),
             training_losses=list(payload.get("training_losses", [])),
             validation_losses=list(payload.get("validation_losses", [])),
             checkpoint_dir=child,

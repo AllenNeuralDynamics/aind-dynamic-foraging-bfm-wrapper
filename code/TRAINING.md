@@ -796,6 +796,23 @@ environment.
 
 > Add a dated entry (newest first) whenever you add or change a feature.
 
+### 2026-12-22
+- **Extend-later restore works again (#144).** `run_hpc.py` calls
+  `maybe_restore_checkpoint_from_wandb` again before training. Commit 422bb4a (2026-07-05) had dropped
+  the call, so from then until this fix `restore_from_run_id` / `BFM_RESTORE_FROM_RUN_ID` was silently
+  ignored and an "extended" run trained from step 0. `tests/test_run_hpc_restore.py` fails if the call
+  goes missing again. The restore now also refuses a run that would never read the seed
+  (`auto_resume=false` or `checkpoint_every_n_steps<=0`), and uses the trainers' own
+  `find_latest_resumable_state` both to skip (only a loadable local checkpoint counts) and to check
+  the download. It refuses a run whose `model.output_dir` is not the seeded directory, and a seed whose
+  saved early-stop decision would end a run that still has early stopping on (set
+  `early_stopping.enabled=false` to extend). A restore interrupted mid-download leaves
+  `outputs/.restore_in_progress` until a new download passes validation; the next start with the same
+  restore id clears that seed and restores again, and a start without one refuses to train on it.
+  Only the source's `checkpoints/` are published into the run (downloaded via a staging directory), so
+  the source's final outputs never ride along into the extension's artifact.
+  `find_latest_resumable_state` now also skips a sidecar that decodes but lacks a required field.
+
 ### 2026-12-14
 - **`session_encoding_type: log_session_number`** (#138): a GRU session clock from the mouse's
   real session-day number k in the session table, feature `log(1 + k) / log(101)`; no per-mouse
