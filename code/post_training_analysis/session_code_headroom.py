@@ -67,6 +67,9 @@ class SessionBatch:
     context: np.ndarray  # [S, E] subject code + session offset, as the model computes it
     length: np.ndarray  # [S] number of real trials
     scored: np.ndarray  # [S] bool, a scored session (else a fit session of the subject code)
+    # [S] rank in the mouse's full session order, sessions without a role included; None when
+    # the batch holds every session of each mouse (the rank is then the order within the batch).
+    order_index: np.ndarray | None = None
 
     @property
     def n_sessions(self) -> int:
@@ -79,6 +82,7 @@ class SessionBatch:
             session_id=tuple(self.session_id[i] for i in cols),
             obs=self.obs[:, cols], target=self.target[:, cols], context=self.context[cols],
             length=self.length[cols], scored=self.scored[cols],
+            order_index=None if self.order_index is None else self.order_index[cols],
         )
 
 
@@ -182,15 +186,23 @@ class DeltaFitter:
         return np.concatenate(deltas), np.concatenate(norms)
 
     def session_ll(self, batch: "SessionBatch", delta: np.ndarray, score_mask: np.ndarray) -> np.ndarray:
-        """Σ log p over the ``score_mask`` trials of each session, with context + δ. [S]"""
+        """Σ log p over the ``score_mask`` trials of each session, with context + δ. [S]
+
+        Runs over at most ``max_columns`` sessions at a time, as ``fit`` does.
+        """
         import jax.numpy as jnp
 
-        return np.asarray(self._session_ll(
-            jnp.asarray(batch.obs, dtype=jnp.float32),
-            jnp.asarray(batch.target),
-            jnp.asarray(batch.context + delta, dtype=jnp.float32),
-            jnp.asarray(score_mask, dtype=jnp.float32),
-        ), dtype=float)
+        n = batch.n_sessions
+        out = []
+        for lo in range(0, n, self.max_columns):
+            cols = slice(lo, min(n, lo + self.max_columns))
+            out.append(np.asarray(self._session_ll(
+                jnp.asarray(batch.obs[:, cols], dtype=jnp.float32),
+                jnp.asarray(batch.target[:, cols]),
+                jnp.asarray(batch.context[cols] + delta[cols], dtype=jnp.float32),
+                jnp.asarray(score_mask[:, cols], dtype=jnp.float32),
+            ), dtype=float))
+        return np.concatenate(out)
 
 
 # ── Data ─────────────────────────────────────────────────────────────────────────────────────
@@ -228,6 +240,13 @@ def session_batch(tuned: Any) -> SessionBatch:
     # Outputs name sessions by their database id, as the re-score's tables do.
     source_column = "source_ses_idx" if "source_ses_idx" in first_rows.columns else "ses_idx"
     source_of = dict(zip(keys, first_rows[source_column].astype(str)))
+    # Rank of every loader session in its mouse's session order, before sessions without a role
+    # are dropped, so that test B's lags keep the real gaps.
+    by_mouse: dict[str, list[str]] = {}
+    for key in column_sessions:
+        by_mouse.setdefault(subject_of[key], []).append(key)
+    full_rank = {key: r for keys_m in by_mouse.values()
+                 for r, key in enumerate(sorted(keys_m, key=lambda k: source_of[k]))}
     context = subject_context(
         tuned.make_eval_network, tuned.params,
         np.asarray(subj[0], dtype=int), np.asarray(sess[0], dtype=int),
@@ -240,6 +259,7 @@ def session_batch(tuned: Any) -> SessionBatch:
         context=np.asarray(context, dtype=np.float32),
         length=valid[columns].astype(int),
         scored=np.asarray([column_sessions[i] in scored_ids for i in columns]),
+        order_index=np.asarray([full_rank[column_sessions[i]] for i in columns], dtype=int),
     )
 
 
@@ -256,16 +276,21 @@ def check_zero_delta(step: Any, batch: SessionBatch, trial_predictions: pd.DataF
     ))
     preds = trial_predictions.copy()
     preds["session_id"] = preds["session_id"].astype(str)
+    by_session = dict(tuple(preds.groupby("session_id", sort=False)))
+    # A 3-action model's re-score fills p_ignore; a 2-action one leaves it NaN or absent.
+    prob_cols = ["p_left", "p_right"]
+    if "p_ignore" in preds.columns and preds["p_ignore"].notna().any():
+        prob_cols.append("p_ignore")
     worst = 0.0
     for s, session in enumerate(batch.session_id):
-        rows = preds[preds["session_id"] == session].sort_values("trial")
+        rows = by_session.get(session, preds.iloc[:0]).sort_values("trial")
         n = int(batch.length[s])
         if len(rows) != n:
             raise ValueError(f"Session {session}: {len(rows)} predictions, {n} trials.")
         response = batch.target[:n, s]
         if not np.array_equal(rows["response"].to_numpy(dtype=int), response):
             raise ValueError(f"Session {session}: responses differ from the re-score's.")
-        probs = rows[["p_left", "p_right"]].to_numpy()
+        probs = rows[prob_cols].to_numpy()
         theirs = np.log(probs[np.arange(n), response])
         worst = max(worst, float(np.max(np.abs(theirs - ll[:n, s]))))
     return worst
@@ -306,7 +331,15 @@ def run_headroom(
     real_s = sb.target >= 0
     order_scored = _mouse_order(sb)
     order_all = _mouse_order(batch)
-    position = {c: (m, i) for m, cols in order_all.items() for i, c in enumerate(cols)}
+    # Test B's lags count the mouse's full session order (``order_index``), so a session without
+    # a role keeps its place; a source that is not in the batch is skipped.
+    if batch.order_index is not None:
+        rank = np.asarray(batch.order_index, dtype=int)
+    else:
+        rank = np.empty(batch.n_sessions, dtype=int)
+        for cols in order_all.values():
+            rank[cols] = np.arange(len(cols))
+    at_rank = {(batch.subject_id[c], int(rank[c])): c for c in range(batch.n_sessions)}
     score_rows: list[dict[str, Any]] = []
     delta_rows: list[dict[str, Any]] = []
 
@@ -326,8 +359,14 @@ def run_headroom(
                                "source_session_id": src, "n_scored": int(n),
                                "ll_delta": float(a), "ll_zero": float(b)})
 
-    # Pairings for the controls, fixed once so every σ uses the same pairs.
-    other_scored = {s: _other_session(rng, order_scored[sb.subject_id[s]], s) for s in range(S)}
+    # Pairings for the controls, fixed once so every σ uses the same pairs. Test A's control
+    # draws its source among the mouse's other sessions that are long enough for that N.
+    eligible_by_n = {n: [s for s in range(S) if sb.length[s] >= n + min_scored] for n in n_fit}
+    other_by_n = {}
+    for n, eligible in eligible_by_n.items():
+        ok = set(eligible)
+        other_by_n[n] = {s: _other_session(rng, [o for o in order_scored[sb.subject_id[s]] if o in ok], s)
+                         for s in eligible}
     random_source = {
         j: _other_session(rng, order_all[batch.subject_id[c]], c) for j, c in enumerate(scored_cols)
     }
@@ -335,7 +374,7 @@ def run_headroom(
     for sigma in sigmas:
         # A: fit on the first N trials of a scored session (sequence cut at N), score the rest.
         for n in n_fit:
-            eligible = [s for s in range(S) if sb.length[s] >= n + min_scored]
+            eligible = eligible_by_n[n]
             if not eligible:
                 continue
             cols = np.asarray(eligible)
@@ -349,8 +388,7 @@ def run_headroom(
             ll_zero = fitter.session_ll(sb, np.zeros_like(delta_by_col), score_mask)
             n_scored = score_mask.sum(axis=0)
             record_scores("A", n, sigma, cols, [None] * len(cols), ll_with[cols], ll_zero[cols], n_scored[cols])
-            eligible_set = set(eligible)
-            pairs = [(s, other_scored[s]) for s in eligible if other_scored[s] in eligible_set]
+            pairs = [(s, o) for s, o in other_by_n[n].items() if o is not None]
             if pairs:
                 swapped = np.zeros_like(sb.context)
                 for s, o in pairs:
@@ -380,10 +418,8 @@ def run_headroom(
                 record_scores(test, k, sigma, tgt, src_ids, ll_with[tgt], ll_zero_all[tgt], n_all[tgt])
 
         for lag in lags:
-            source_of = {}
-            for j, c in enumerate(scored_cols):
-                mouse, i = position[c]
-                source_of[j] = order_all[mouse][i - lag] if i - lag >= 0 else None
+            source_of = {j: at_rank.get((batch.subject_id[c], int(rank[c]) - lag))
+                         for j, c in enumerate(scored_cols)}
             score_with_sources("B", lag, source_of)
         score_with_sources("B_random", 0, random_source)
         score_with_sources("B_self", 0, {j: int(c) for j, c in enumerate(scored_cols)})
@@ -416,7 +452,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--n-fit", default="25,50,100,200", help="Test A: fit-prefix lengths.")
     parser.add_argument("--lags", default="1,2,3,6,10",
-                        help="Test B: lags in the mouse's own session order (either role).")
+                        help="Test B: lags in the mouse's full session order (sources of either "
+                             "role; a source without a role is skipped).")
     parser.add_argument("--sigma-multipliers", default="0.03,0.05,0.1,0.15,0.2,0.3,0.5,1,3",
                         help="σ grid, in units of the held-out subject codes' spread.")
     parser.add_argument("--n-steps", type=int, default=300)

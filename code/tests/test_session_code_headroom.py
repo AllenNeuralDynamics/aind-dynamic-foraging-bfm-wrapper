@@ -7,6 +7,7 @@ import unittest
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
+import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
@@ -23,14 +24,14 @@ from post_training_analysis.session_code_headroom import (  # noqa: E402
 H, E, OBS = 6, 3, 2
 
 
-def _toy_step(seed: int = 0) -> GruStep:
+def _toy_step(seed: int = 0, n_actions: int = 2) -> GruStep:
     rng = np.random.default_rng(seed)
     return GruStep(
         w_i=jnp.asarray(rng.normal(0, 0.8, (OBS + E, 3 * H)), dtype=jnp.float32),
         w_h=jnp.asarray(rng.normal(0, 0.4, (H, 3 * H)), dtype=jnp.float32),
         b=jnp.asarray(rng.normal(0, 0.1, (3 * H,)), dtype=jnp.float32),
-        readout_w=jnp.asarray(rng.normal(0, 1.5, (H, 2)), dtype=jnp.float32),
-        readout_b=jnp.zeros((2,), dtype=jnp.float32),
+        readout_w=jnp.asarray(rng.normal(0, 1.5, (H, n_actions)), dtype=jnp.float32),
+        readout_b=jnp.zeros((n_actions,), dtype=jnp.float32),
     )
 
 
@@ -53,12 +54,12 @@ def _simulate(step: GruStep, context: np.ndarray, lengths, seed: int = 1):
     return obs, target
 
 
-def _batch(obs, target, context, subjects, sessions, scored=None) -> SessionBatch:
+def _batch(obs, target, context, subjects, sessions, scored=None, order_index=None) -> SessionBatch:
     scored = np.ones(len(sessions), dtype=bool) if scored is None else np.asarray(scored, dtype=bool)
     return SessionBatch(
         subject_id=tuple(subjects), session_id=tuple(sessions), obs=obs, target=target,
         context=np.asarray(context, dtype=np.float32), length=(target >= 0).sum(axis=0),
-        scored=scored,
+        scored=scored, order_index=None if order_index is None else np.asarray(order_index),
     )
 
 
@@ -145,6 +146,37 @@ class HeadroomTest(unittest.TestCase):
         d1, _ = whole.fit(obs, target, context, target >= 0, sigma=0.5)
         d2, _ = chunked.fit(obs, target, context, target >= 0, sigma=0.5)
         np.testing.assert_allclose(d1, d2, atol=1e-5)
+        batch = _batch(obs, target, context, ["m"] * 3, ["s1", "s2", "s3"])
+        np.testing.assert_allclose(whole.session_ll(batch, d1, target >= 0),
+                                   chunked.session_ll(batch, d1, target >= 0), rtol=1e-6)
+
+    def test_lags_keep_gaps_of_sessions_without_a_role(self):
+        context = np.zeros((3, E), dtype=np.float32)
+        obs, target = _simulate(self.step, context, [120, 130, 110])
+        fitter = DeltaFitter(self.step, n_steps=5, lr=0.05)
+        # Full order 01 (fit), 03 (score), 05 (no role, not in the batch), 07 (score).
+        batch = _batch(obs, target, context, ["m"] * 3, ["m_2024-01-01", "m_2024-01-03", "m_2024-01-07"],
+                       scored=[False, True, True], order_index=[0, 1, 3])
+        scores, _ = run_headroom(fitter, batch, n_fit=[25], lags=[1, 2, 3], sigmas=[1.0], min_scored=20, seed=0)
+
+        def pairs(k):
+            rows = scores[(scores["test"] == "B") & (scores["k"] == k)]
+            return dict(zip(rows["session_id"], rows["source_session_id"]))
+
+        self.assertEqual(pairs(1), {"m_2024-01-03": "m_2024-01-01"})  # 07's lag-1 source (05) is absent
+        self.assertEqual(pairs(2), {"m_2024-01-07": "m_2024-01-03"})
+        self.assertEqual(pairs(3), {"m_2024-01-07": "m_2024-01-01"})
+
+    def test_a_control_sources_come_from_long_enough_sessions(self):
+        context = np.zeros((3, E), dtype=np.float32)
+        obs, target = _simulate(self.step, context, [200, 60, 210])
+        fitter = DeltaFitter(self.step, n_steps=5, lr=0.05)
+        batch = _batch(obs, target, context, ["m"] * 3, ["m_a", "m_b", "m_c"])
+        for seed in range(5):  # any draw: the short session m_b is never a source
+            scores, _ = run_headroom(fitter, batch, n_fit=[100], lags=[1], sigmas=[1.0], min_scored=50, seed=seed)
+            other = scores[scores["test"] == "A_other"]
+            self.assertEqual(dict(zip(other["session_id"], other["source_session_id"])),
+                             {"m_a": "m_c", "m_c": "m_a"})
 
     def test_zero_delta_check_against_predictions(self):
         context = np.zeros((2, E), dtype=np.float32)
@@ -160,6 +192,25 @@ class HeadroomTest(unittest.TestCase):
                 rows.append({"session_id": session, "trial": t, "response": int(target[t, s]),
                              "p_left": 1 - p_right, "p_right": p_right})
         self.assertLess(check_zero_delta(self.step, batch, pd.DataFrame(rows)), 1e-5)
+
+    def test_zero_delta_check_with_ignored_trials(self):
+        step = _toy_step(n_actions=3)
+        context = np.zeros((2, E), dtype=np.float32)
+        rng = np.random.default_rng(2)
+        lengths = [30, 25]
+        obs = -np.ones((30, 2, OBS), dtype=np.float32)
+        target = -np.ones((30, 2), dtype=int)
+        for s, n in enumerate(lengths):
+            target[:n, s] = rng.integers(0, 3, n)  # 2 = ignore
+            obs[1:n, s, 0] = target[: n - 1, s]
+            obs[1:n, s, 1] = rng.integers(0, 2, n - 1)
+        batch = _batch(obs, target, context, ["m", "m"], ["s1", "s2"])
+        c_seq = jnp.broadcast_to(jnp.asarray(context)[None], (30,) + context.shape)
+        probs = np.asarray(jax.nn.softmax(step.run(jnp.asarray(obs), c_seq) @ step.readout_w + step.readout_b))
+        rows = [{"session_id": session, "trial": t, "response": int(target[t, s]), "p_left": probs[t, s, 0],
+                 "p_right": probs[t, s, 1], "p_ignore": probs[t, s, 2]}
+                for s, session in enumerate(batch.session_id) for t in range(lengths[s])]
+        self.assertLess(check_zero_delta(step, batch, pd.DataFrame(rows)), 1e-5)
 
 
 if __name__ == "__main__":
