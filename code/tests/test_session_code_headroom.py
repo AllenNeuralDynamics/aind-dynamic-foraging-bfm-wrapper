@@ -192,6 +192,10 @@ class HeadroomTest(unittest.TestCase):
                 rows.append({"session_id": session, "trial": t, "response": int(target[t, s]),
                              "p_left": 1 - p_right, "p_right": p_right})
         self.assertLess(check_zero_delta(self.step, batch, pd.DataFrame(rows)), 1e-5)
+        bad = pd.DataFrame(rows)
+        bad.loc[3, ["p_left", "p_right"]] = np.nan
+        with self.assertRaises(ValueError):
+            check_zero_delta(self.step, batch, bad)
 
     def test_zero_delta_check_with_ignored_trials(self):
         step = _toy_step(n_actions=3)

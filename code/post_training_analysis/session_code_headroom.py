@@ -263,17 +263,20 @@ def session_batch(tuned: Any) -> SessionBatch:
     )
 
 
-def check_zero_delta(step: Any, batch: SessionBatch, trial_predictions: pd.DataFrame) -> float:
+def check_zero_delta(step: Any, batch: SessionBatch, trial_predictions: pd.DataFrame,
+                     *, max_columns: int = 2500) -> float:
     """Max |log p| difference between this tool's δ = 0 pass and the re-score's predictions.
 
     ``trial_predictions`` is the re-score's ``trial_predictions.csv.gz`` (``session_id`` is the
-    database session id, ``response`` the observed choice).
+    database session id, ``response`` the observed choice). The forward pass runs over at most
+    ``max_columns`` sessions at a time. A non-finite difference is an error.
     """
     import jax.numpy as jnp
 
-    ll = np.asarray(trial_log_likelihoods(
-        step, jnp.asarray(batch.obs), jnp.asarray(batch.target), jnp.asarray(batch.context)
-    ))
+    ll = np.concatenate([np.asarray(trial_log_likelihoods(
+        step, jnp.asarray(batch.obs[:, lo:lo + max_columns]), jnp.asarray(batch.target[:, lo:lo + max_columns]),
+        jnp.asarray(batch.context[lo:lo + max_columns]),
+    )) for lo in range(0, batch.n_sessions, max_columns)], axis=1)
     preds = trial_predictions.copy()
     preds["session_id"] = preds["session_id"].astype(str)
     by_session = dict(tuple(preds.groupby("session_id", sort=False)))
@@ -292,7 +295,10 @@ def check_zero_delta(step: Any, batch: SessionBatch, trial_predictions: pd.DataF
             raise ValueError(f"Session {session}: responses differ from the re-score's.")
         probs = rows[prob_cols].to_numpy()
         theirs = np.log(probs[np.arange(n), response])
-        worst = max(worst, float(np.max(np.abs(theirs - ll[:n, s]))))
+        diff = np.abs(theirs - ll[:n, s])
+        if not np.all(np.isfinite(diff)):
+            raise ValueError(f"Session {session}: non-finite log p in the δ = 0 check.")
+        worst = max(worst, float(np.max(diff)))
     return worst
 
 
@@ -455,7 +461,10 @@ def _parser() -> argparse.ArgumentParser:
                         help="Test B: lags in the mouse's full session order (sources of either "
                              "role; a source without a role is skipped).")
     parser.add_argument("--sigma-multipliers", default="0.03,0.05,0.1,0.15,0.2,0.3,0.5,1,3",
-                        help="σ grid, in units of the held-out subject codes' spread.")
+                        help="σ grid, in units of the reference spread (--sigma-spread).")
+    parser.add_argument("--sigma-spread", type=float, default=None,
+                        help="Reference spread for the σ grid; default: the RMS spread of the held-out "
+                             "subject codes (needs two mice with different codes).")
     parser.add_argument("--n-steps", type=int, default=300)
     parser.add_argument("--lr", type=float, default=0.05, help="Adam's first step, in units of σ.")
     parser.add_argument("--max-columns", type=int, default=2500, help="Sessions per fit chunk.")
@@ -491,14 +500,18 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     step = GruStep.from_params(tuned.params)
 
     predictions = pd.read_csv(rescore_dir / "trial_predictions.csv.gz")
-    worst = check_zero_delta(step, batch, predictions)
+    worst = check_zero_delta(step, batch, predictions, max_columns=args.max_columns)
     logger.info("delta = 0 reproduces the re-score: max |log p difference| = %.3g", worst)
     if worst > args.zero_delta_tolerance:
         raise ValueError(f"delta = 0 differs from the re-score by {worst:.3g} > {args.zero_delta_tolerance}.")
 
     embeddings = pd.read_csv(rescore_dir / "subject_embeddings.csv", dtype={"subject_id": str})
     codes = embeddings[[c for c in embeddings.columns if c.startswith("emb_")]].to_numpy()
-    spread = float(np.sqrt(np.mean(np.var(codes, axis=0))))
+    spread = (float(args.sigma_spread) if args.sigma_spread is not None
+              else float(np.sqrt(np.mean(np.var(codes, axis=0)))))
+    if not np.isfinite(spread) or spread <= 0:
+        raise ValueError(f"The σ reference spread is {spread} (one held-out mouse, or identical codes); "
+                         "pass --sigma-spread.")
     sigmas = [m * spread for m in _floats(args.sigma_multipliers)]
     fitter = DeltaFitter(step, n_steps=args.n_steps, lr=args.lr, max_columns=args.max_columns)
     scores, deltas = run_headroom(
@@ -521,6 +534,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "n_subjects": len(set(batch.subject_id)),
         "zero_delta_max_abs_log_p_difference": worst,
         "subject_code_spread": spread,
+        "subject_code_spread_from": "--sigma-spread" if args.sigma_spread is not None else "subject codes",
         "sigma_multipliers": _floats(args.sigma_multipliers),
         "sigmas": sigmas,
         "n_fit": _ints(args.n_fit),
