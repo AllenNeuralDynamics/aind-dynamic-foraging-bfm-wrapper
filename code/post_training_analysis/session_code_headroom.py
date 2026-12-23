@@ -440,6 +440,20 @@ def run_headroom(
     return pd.DataFrame(score_rows), pd.DataFrame(delta_rows)
 
 
+def convergence_summary(deltas: pd.DataFrame, threshold: float) -> list[dict[str, Any]]:
+    """Fits per (kind, σ). A fit counts as converged only if its gradient norm is finite and below
+    ``threshold``; ``max_grad_norm`` is over the finite norms (None if there are none)."""
+    rows = []
+    for (kind, sigma), g in deltas.groupby(["kind", "sigma"]):
+        norm = g["grad_norm"].to_numpy(dtype=float)
+        finite = np.isfinite(norm)
+        rows.append({"kind": kind, "sigma": float(sigma), "n_fits": int(len(norm)),
+                     "max_grad_norm": float(norm[finite].max()) if finite.any() else None,
+                     "n_non_finite": int((~finite).sum()),
+                     "n_not_converged": int((~(norm < threshold)).sum())})
+    return rows
+
+
 # ── CLI ──────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -546,12 +560,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "seed": args.seed,
         "max_sessions": args.max_sessions,
         "converged_grad_norm": args.converged_grad_norm,
-        "convergence": [
-            {"kind": kind, "sigma": float(sigma), "n_fits": int(len(g)),
-             "max_grad_norm": float(g["grad_norm"].max()),
-             "n_not_converged": int((g["grad_norm"] >= args.converged_grad_norm).sum())}
-            for (kind, sigma), g in deltas.groupby(["kind", "sigma"])
-        ],
+        "convergence": convergence_summary(deltas, args.converged_grad_norm),
         "outputs": {name: _sha256_file(out / name) for name in ("scores.csv", "deltas.csv")},
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

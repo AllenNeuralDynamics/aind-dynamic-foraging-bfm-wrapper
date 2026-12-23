@@ -17,6 +17,7 @@ from post_training_analysis.session_code_headroom import (  # noqa: E402
     DeltaFitter,
     SessionBatch,
     check_zero_delta,
+    convergence_summary,
     run_headroom,
     trial_log_likelihoods,
 )
@@ -215,6 +216,12 @@ class HeadroomTest(unittest.TestCase):
                  "p_right": probs[t, s, 1], "p_ignore": probs[t, s, 2]}
                 for s, session in enumerate(batch.session_id) for t in range(lengths[s])]
         self.assertLess(check_zero_delta(step, batch, pd.DataFrame(rows)), 1e-5)
+
+    def test_non_finite_gradient_norm_is_not_converged(self):
+        deltas = pd.DataFrame({"kind": ["A"] * 3, "sigma": [1.0] * 3, "grad_norm": [0.001, np.nan, 0.02]})
+        (row,) = convergence_summary(deltas, 0.01)
+        self.assertEqual((row["n_fits"], row["n_non_finite"], row["n_not_converged"]), (3, 1, 2))
+        self.assertAlmostEqual(row["max_grad_norm"], 0.02)
 
 
 if __name__ == "__main__":
