@@ -43,6 +43,7 @@ import hashlib
 import json
 import logging
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -259,14 +260,27 @@ def rescore_finetune_config(
     return config
 
 
-def extract_heldout_trial_states(
+@dataclass(frozen=True)
+class TunedHeldoutModel:
+    """A re-score's tuned model, rebuilt from its saved outputs (``rebuild_tuned_heldout_model``)."""
+
+    params: Any
+    make_eval_network: Any
+    bundle: Any
+    source_run: Any
+    architecture: dict[str, Any]
+    manifest: dict[str, Any]
+    session_lambda: float
+
+
+def rebuild_tuned_heldout_model(
     model_dir: str | Path,
     rescore_dir: str | Path,
     *,
     roles: str | Path | None = None,
-    extra_cols_to_retain: Sequence[str] | None = None,
-) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Per-trial GRU states of the held-out mice, rebuilt from a re-score's saved outputs.
+    extra_cols_to_retain: Sequence[str] = (),
+) -> TunedHeldoutModel:
+    """Rebuild the tuned held-out model of a re-score from its saved outputs.
 
     ``model_dir`` is the SOURCE run (e.g. its hydrated ``gru-output`` artifact);
     ``rescore_dir`` holds this tool's outputs (the ``heldout-rescore`` artifact):
@@ -278,11 +292,7 @@ def extract_heldout_trial_states(
     and the rebuilt subject index and session context must equal the saved maps.
     ``roles`` defaults to the re-score's own copy of the roles file (``roles.<ext>`` in
     ``rescore_dir``), else the manifest's path; either way it must match the manifest's sha256.
-
-    Returns ``(trial_df, info)`` in the ``gru_trial_states`` layout (see its timing
-    convention) for every trial the model steps through, plus ``use``: ``tuned``,
-    ``scored`` or ``none`` (a session without a role: in the sequence, never tuned or
-    scored; ``trial_predictions.csv.gz`` leaves these out).
+    ``extra_cols_to_retain`` are raw columns to keep in ``bundle.raw``.
     """
     from post_training_analysis import heldout_finetuning as hf
     from post_training_analysis import gru_trial_states as gts
@@ -295,8 +305,6 @@ def extract_heldout_trial_states(
         resolve_subject_embedding_module_key,
     )
 
-    if extra_cols_to_retain is None:
-        extra_cols_to_retain = gts.TASK_STATE_COLUMNS
     model_dir = Path(model_dir).expanduser().resolve()
     rescore_dir = Path(rescore_dir).expanduser()
     manifest = json.loads((rescore_dir / "manifest.json").read_text())
@@ -374,8 +382,45 @@ def extract_heldout_trial_states(
         metadata=bundle.metadata,
         session_lambda=session_lambda,
     )
+    return TunedHeldoutModel(
+        params=params,
+        make_eval_network=make_eval_network,
+        bundle=bundle,
+        source_run=source_run,
+        architecture=architecture,
+        manifest=manifest,
+        session_lambda=session_lambda,
+    )
+
+
+def extract_heldout_trial_states(
+    model_dir: str | Path,
+    rescore_dir: str | Path,
+    *,
+    roles: str | Path | None = None,
+    extra_cols_to_retain: Sequence[str] | None = None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Per-trial GRU states of the held-out mice, rebuilt from a re-score's saved outputs.
+
+    The tuned model and its held-out data come from ``rebuild_tuned_heldout_model`` (see
+    there for the inputs and the checks).
+
+    Returns ``(trial_df, info)`` in the ``gru_trial_states`` layout (see its timing
+    convention) for every trial the model steps through, plus ``use``: ``tuned``,
+    ``scored`` or ``none`` (a session without a role: in the sequence, never tuned or
+    scored; ``trial_predictions.csv.gz`` leaves these out).
+    """
+    from post_training_analysis import heldout_finetuning as hf
+    from post_training_analysis import gru_trial_states as gts
+
+    if extra_cols_to_retain is None:
+        extra_cols_to_retain = gts.TASK_STATE_COLUMNS
+    tuned = rebuild_tuned_heldout_model(
+        model_dir, rescore_dir, roles=roles, extra_cols_to_retain=extra_cols_to_retain
+    )
+    bundle, source_run = tuned.bundle, tuned.source_run
     output_df, n_action_logits = hf._gru_output_dataframe(
-        params=params, make_eval_network=make_eval_network, bundle=bundle
+        params=tuned.params, make_eval_network=tuned.make_eval_network, bundle=bundle
     )
     split = hf._trial_probability_table_from_output(output_df, n_action_logits, bundle=bundle)["split"]
     output_df["use"] = split.map({"train": "tuned", "eval": "scored", "none": "none"}).to_numpy()
@@ -384,12 +429,12 @@ def extract_heldout_trial_states(
     )
     scored = trial_df[trial_df["use"] == "scored"]
     info = {
-        "model_dir": str(model_dir),
-        "rescore_dir": str(rescore_dir),
-        "pass": manifest["pass"],
-        "checkpoint_label": checkpoint["label"],
+        "model_dir": str(Path(model_dir).expanduser().resolve()),
+        "rescore_dir": str(Path(rescore_dir).expanduser()),
+        "pass": tuned.manifest["pass"],
+        "checkpoint_label": tuned.manifest["checkpoint"]["label"],
         "params_path": source_run.params_path,
-        "session_lambda": session_lambda,
+        "session_lambda": tuned.session_lambda,
         "n_actions": int(n_action_logits),
         "n_trials": int(len(trial_df)),
         "n_trials_by_use": {k: int(v) for k, v in trial_df["use"].value_counts().items()},

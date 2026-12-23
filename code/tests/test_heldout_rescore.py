@@ -620,6 +620,43 @@ class TestHeldoutRescore(unittest.TestCase):
                     shifted, _ = heldout_rescore.extract_heldout_trial_states(model_dir, out)
                 self.assertFalse(np.allclose(shifted["p_model1_left"], states["p_model1_left"], atol=1e-4))
 
+    def test_session_code_headroom_batch_reproduces_the_rescore(self):
+        """Rebuild -> session_batch -> delta = 0 check on a session-conditioned 3-way re-score at
+        lambda 1 with nonzero session offsets, and one session left without a role: its rank
+        stays a gap in the mouse's order."""
+        from post_training_analysis.gru_step import GruStep
+        from post_training_analysis.session_code_headroom import check_zero_delta, session_batch
+
+        model_dir = self._source_run("include", session_conditioning=True)
+        for step in (10, 20):  # nonzero session offsets (the offset's output layer starts at 0)
+            path = model_dir / "outputs" / "checkpoints" / f"step_{step}" / "params.json"
+            params = json.loads(path.read_text())
+            for key in [k for k in params if "session" in k]:
+                params[key] = {name: (np.asarray(v) + 0.7).tolist() for name, v in params[key].items()}
+            path.write_text(json.dumps(params))
+        roles = pd.read_csv(self._alternation_roles("include"), dtype=str)
+        subject = HELDOUT_SUBJECTS[0]
+        dropped = sorted(roles.loc[roles["subject_id"] == subject, "session_id"])[0]
+        roles_path = self.tmp / "roles_dropped.csv"
+        roles[roles["session_id"] != dropped].to_csv(roles_path, index=False)
+        out, manifest = self._rescore(model_dir, roles_path, "--session-lambda", "1")
+        self.assertEqual(manifest["checkpoint"]["finetune_session_curriculum_lambda"], 1.0)
+        with mock.patch(LOAD_PATCH, return_value=(self.heldout_df.copy(), list(HELDOUT_SUBJECTS))):
+            tuned = heldout_rescore.rebuild_tuned_heldout_model(model_dir, out)
+        batch = session_batch(tuned)
+        self.assertEqual(batch.n_sessions, 2 * N_SESSIONS - 1)
+        self.assertNotIn(dropped, batch.session_id)
+        ranks = {s: sorted(int(r) for r, m in zip(batch.order_index, batch.subject_id) if m == s)
+                 for s in HELDOUT_SUBJECTS}
+        self.assertEqual(ranks[subject], list(range(1, N_SESSIONS)))  # rank 0 is the dropped session
+        self.assertEqual(ranks[HELDOUT_SUBJECTS[1]], list(range(N_SESSIONS)))
+        mine = [i for i, m in enumerate(batch.subject_id) if m == subject]
+        self.assertGreater(np.ptp(batch.context[mine], axis=0).max(), 1e-3)  # offsets differ by session
+        predictions = pd.read_csv(out / "trial_predictions.csv.gz")
+        self.assertTrue(predictions["p_ignore"].notna().all())  # 3-way
+        step = GruStep.from_params(tuned.params)
+        self.assertLess(check_zero_delta(step, batch, predictions, max_columns=3), 1e-5)
+
     def test_reused_output_dir_drops_an_earlier_session_map(self):
         out = self.tmp / "reused"
         self._rescore(self._source_run("include", True), self._alternation_roles("include"), out=out)
