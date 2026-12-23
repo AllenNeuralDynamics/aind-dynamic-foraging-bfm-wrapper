@@ -1030,6 +1030,7 @@ def _build_gru_network(
         "session_delta_n_layers": int(architecture.get("session_delta_n_layers", 3)),
         "session_delta_hidden_size": int(architecture.get("session_delta_hidden_size", 16)),
         "session_max_index_by_subject_index": (),
+        "session_number_by_subject_index": (),
     }
     if run.multisubject:
         max_n_subjects = metadata.get("num_subjects")
@@ -1086,6 +1087,9 @@ def _build_gru_network(
             int(value)
             for value in session_conditioning_cfg["session_max_index_by_subject_index"]
         ),
+        session_number_by_subject_index=session_conditioning_cfg[
+            "session_number_by_subject_index"
+        ],
     )
 
     params = _load_saved_params(Path(run.params_path))

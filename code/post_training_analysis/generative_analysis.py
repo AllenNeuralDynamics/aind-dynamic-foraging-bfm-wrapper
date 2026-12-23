@@ -37,6 +37,18 @@ _ROLLOUT_MODE_CURRICULUM_MATCHED = "curriculum_matched"
 # (ignore_policy="include") models. Matches the data loader's animal_response
 # encoding (0=left, 1=right, 2=ignore) and gru_trainer's _IGNORE_CLASS_INDEX.
 _IGNORE_ACTION = 2
+_ROLLOUT_CHOICE_CODINGS = ("scalar", "onehot")
+
+
+def _rollout_observation(choice: int, reward: float, choice_coding: str) -> list[float]:
+    """The previous-trial observation a rollout feeds back, coded as in training.
+
+    ``data.choice_coding`` "scalar": [choice, reward]. "onehot": [left, right, ignore, reward]
+    (data_loaders.mice.apply_choice_coding). Before the first trial every channel is -1.
+    """
+    if choice_coding == "onehot":
+        return [float(choice == 0), float(choice == 1), float(choice == _IGNORE_ACTION), float(reward)]
+    return [float(choice), float(reward)]
 _DEFAULT_WINDOW_SIZE = 10
 _DEFAULT_HISTORY_MAX_TRIALS_BACK = 3
 _DEFAULT_HISTORY_AGGREGATE_MIN_TRIALS = 10
@@ -151,6 +163,11 @@ def resolve_model_run(
 
     baseline_output_path = None
     if model_type == "baseline_rl":
+        if _explicit_checkpoint_step(normalized_policy) is not None:
+            raise ValueError(
+                f"checkpoint_policy={checkpoint_policy!r}: baseline RL runs have no "
+                "checkpoint steps."
+            )
         baseline_output_path = outputs_dir / "baseline_rl_output.json"
         if not baseline_output_path.exists():
             raise FileNotFoundError(
@@ -520,7 +537,7 @@ def load_animal_session_history(
     return session_history
 
 
-def _run_batched_rollout(runner, lanes, *, n_actions: int):
+def _run_batched_rollout(runner, lanes, *, n_actions: int, choice_coding: str = "scalar"):
     """Roll out every lane in ``lanes`` in lockstep, batching the model step
     across lanes.
 
@@ -540,6 +557,7 @@ def _run_batched_rollout(runner, lanes, *, n_actions: int):
     if n_lanes == 0:
         return [], []
     max_trials = max(int(lane["n_trials"]) for lane in lanes)
+    obs_width = len(_rollout_observation(0, 0.0, choice_coding))
 
     tasks: list[Any] = []
     rngs: list[Any] = []
@@ -554,22 +572,22 @@ def _run_batched_rollout(runner, lanes, *, n_actions: int):
             task.reset()
         tasks.append(task)
         rngs.append(np.random.default_rng(int(lane["seed"])))
-        # encode_inputs returns [*static_prefix, prev_choice, prev_reward]; the
-        # prefix (subject/session indices) is constant across trials, so build
-        # it once and only mutate the trailing [prev_choice, prev_reward].
+        # encode_inputs returns [*static_prefix, *observation]; the prefix
+        # (subject/session indices) is constant across trials, so build it once
+        # and only mutate the trailing observation (_rollout_observation).
         if hasattr(runner, "encode_inputs"):
             encoded = runner.encode_inputs(
                 lane["subject_id"],
                 lane["model_ses_idx"],
-                [0.0, 0.0],
+                [0.0] * obs_width,
                 source_session_id=lane["source_ses_idx"],
             )
         else:
-            encoded = [0.0, 0.0]
-        prefixes.append([float(value) for value in encoded[:-2]])
+            encoded = [0.0] * obs_width
+        prefixes.append([float(value) for value in encoded[:-obs_width]])
 
     prefix_width = len(prefixes[0])
-    inputs_np = np.full((n_lanes, prefix_width + 2), -1.0, dtype=np.float32)
+    inputs_np = np.full((n_lanes, prefix_width + obs_width), -1.0, dtype=np.float32)
     for lane_index in range(n_lanes):
         if prefix_width:
             inputs_np[lane_index, :prefix_width] = prefixes[lane_index]
@@ -583,8 +601,8 @@ def _run_batched_rollout(runner, lanes, *, n_actions: int):
     # convention (0=left, 1=right, 2=ignore/no-response). An ignore is a
     # NON-ACTION: the mouse made no port choice, so we do NOT step the foraging
     # task (no poke registered, block/bait state does not advance), earn no
-    # reward, and feed (prev_choice=2, prev_reward=0) back to the model — exactly
-    # how a real ignore trial appears in the training inputs. For 2-way models
+    # reward, and feed the ignore back to the model with reward 0, coded as in
+    # training (scalar (2, 0) or one-hot (0, 0, 1, 0)). For 2-way models
     # (n_actions==2) this branch never fires and behaviour is unchanged.
     for trial_index in range(max_trials):
         logits_batch, state = runner.step_batch(inputs_np, state)
@@ -599,8 +617,9 @@ def _run_batched_rollout(runner, lanes, *, n_actions: int):
                 reward = _step_task_reward(tasks[lane_index], choice)
             choice_histories[lane_index].append(float(choice))
             reward_histories[lane_index].append(float(reward))
-            inputs_np[lane_index, -2] = float(choice)
-            inputs_np[lane_index, -1] = float(reward)
+            inputs_np[lane_index, -obs_width:] = _rollout_observation(
+                choice, reward, choice_coding
+            )
 
     return choice_histories, reward_histories
 
@@ -624,6 +643,18 @@ def simulate_model_sessions(
 
     run = _coerce_resolved_run(resolved_run)
     _validate_multisubject_analysis_split(run)
+    choice_coding = (run.run_config.get("data") or {}).get("choice_coding") or "scalar"
+    if choice_coding not in _ROLLOUT_CHOICE_CODINGS:
+        raise NotImplementedError(
+            f"Post-training simulation supports data.choice_coding in {_ROLLOUT_CHOICE_CODINGS}; "
+            f"this run uses {choice_coding!r}."
+        )
+    from utils.trial_timing_features import resolve_timing_config  # noqa: PLC0415
+
+    if resolve_timing_config((run.run_config.get("data") or {}).get("timing_features")).enabled:
+        # The rollout writes only the choice/reward observation into the trailing input columns;
+        # it has no reaction times or lick counts to feed, so a timing run would get garbage.
+        raise NotImplementedError("Post-training simulation does not support data.timing_features.")
     if run.ignore_policy not in ("exclude", "include"):
         raise NotImplementedError(
             "Post-training simulation supports ignore_policy in "
@@ -731,7 +762,7 @@ def simulate_model_sessions(
             max_trials,
         )
         choice_histories, reward_histories = _run_batched_rollout(
-            runner, chunk, n_actions=runner.n_actions
+            runner, chunk, n_actions=runner.n_actions, choice_coding=choice_coding
         )
         for lane_index, lane in enumerate(chunk):
             if int(n_rollouts_per_session) == 1:
@@ -4777,6 +4808,8 @@ def _normalize_split(split: str) -> str:
 
 def _normalize_checkpoint_policy(checkpoint_policy: str) -> str:
     normalized = str(checkpoint_policy).strip().lower()
+    if _explicit_checkpoint_step(normalized) is not None:
+        return normalized
     if normalized not in {
         _CHECKPOINT_POLICY_BEST_EVAL,
         _CHECKPOINT_POLICY_BEST_HELDOUT,
@@ -4784,9 +4817,17 @@ def _normalize_checkpoint_policy(checkpoint_policy: str) -> str:
     }:
         raise ValueError(
             f"Unsupported checkpoint_policy={checkpoint_policy!r}. "
-            "Use 'best_eval', 'best_heldout', or 'final'."
+            "Use 'best_eval', 'best_heldout', 'final', or 'step_<N>'."
         )
     return normalized
+
+
+def _explicit_checkpoint_step(checkpoint_policy: str) -> int | None:
+    """Return N for an explicit ``step_<N>`` policy, else None."""
+    prefix = "step_"
+    if checkpoint_policy.startswith(prefix) and checkpoint_policy[len(prefix):].isdigit():
+        return int(checkpoint_policy[len(prefix):])
+    return None
 
 
 def _resolve_split_selection(
@@ -4830,6 +4871,35 @@ def _resolve_checkpoint_artifact(
             final_step,
             "final",
             "Selected top-level final params.json.",
+            None,
+        )
+
+    explicit_step = _explicit_checkpoint_step(checkpoint_policy)
+    if explicit_step is not None:
+        # An explicit step must exist: never fall back to another checkpoint.
+        records = [
+            item
+            for item in list(_as_dict(checkpoint_index).get("checkpoints", []) or [])
+            if _coerce_optional_int(item.get("step")) == explicit_step
+        ]
+        candidate = _resolve_artifact_path(
+            model_dir=model_dir,
+            outputs_dir=outputs_dir,
+            # A record without a params_path must not resolve to the final params.json.
+            reported_path=(
+                (records[0].get("params_path") if records else None)
+                or f"outputs/checkpoints/step_{explicit_step}/params.json"
+            ),
+        )
+        if not candidate.exists():
+            raise FileNotFoundError(
+                f"checkpoint_policy={checkpoint_policy!r}: no params at {candidate}."
+            )
+        return (
+            candidate,
+            explicit_step,
+            f"step_{explicit_step}",
+            "Selected the explicitly requested checkpoint step.",
             None,
         )
 
@@ -5389,6 +5459,17 @@ def _restore_model_runner(resolved_run: ResolvedModelRun):
                 architecture["session_delta_hidden_size"] = run_architecture[
                     "session_delta_hidden_size"
                 ]
+        session_number_by_subject_index = None
+        if session_conditioning_enabled:
+            multisubject_mod = importlib.import_module("utils.multisubject")
+            session_number_by_subject_index = (
+                multisubject_mod.session_number_by_subject_index_from_session_context(
+                    multisubject_mod.load_session_context_map(
+                        resolved_run.session_context_map_path
+                    ),
+                    n_subjects=len(subject_id_to_index),
+                )
+            )
         make_network = make_gru_network(
             hidden_size=int(architecture["hidden_size"]),
             output_size=output_size,
@@ -5428,6 +5509,7 @@ def _restore_model_runner(resolved_run: ResolvedModelRun):
                 if session_conditioning_enabled
                 else None
             ),
+            session_number_by_subject_index=session_number_by_subject_index,
         )
         n_actions = int(output_size)
     else:

@@ -33,6 +33,7 @@ class HeldoutEvalConfig:
     snapshot: str | None = None
     ignore_policy: str = "exclude"
     features: Mapping[str, Any] | None = None
+    choice_coding: str = "scalar"
     batch_size: int | None = None
     batch_mode: str = "random"
     heldout_example_sessions_per_subject: int = 1
@@ -82,6 +83,7 @@ class HeldoutEvalConfig:
             snapshot=_cfg_get(data_cfg, "snapshot", None),
             ignore_policy=str(_cfg_get(data_cfg, "ignore_policy", "exclude")),
             features=features,
+            choice_coding=str(_cfg_get(data_cfg, "choice_coding", None) or "scalar"),
             batch_size=_cfg_get(data_cfg, "batch_size", None),
             batch_mode=str(_cfg_get(data_cfg, "batch_mode", "random")),
             heldout_example_sessions_per_subject=int(

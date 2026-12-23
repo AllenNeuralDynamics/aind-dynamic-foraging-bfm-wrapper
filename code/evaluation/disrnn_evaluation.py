@@ -20,6 +20,7 @@ from evaluation.plotting import (
     save_figure,
 )
 from utils.load_mice_database import load_mice_from_database
+from utils.split_digest import heldout_eval_digests, record_split_digests
 
 from evaluation.heldout_eval_config import (
     HeldoutEvalConfig,
@@ -393,6 +394,11 @@ def evaluate_disrnn_on_heldout_subjects(
 
     if heldout_data is None:
         heldout_data = load_disrnn_heldout_subject_data(hydra_config)
+        # loaded here, after the runner's digest point: record what is scored (wrapper #131)
+        # provenance goes to the run even when metric logging is off (the runner passes False)
+        record_split_digests(wandb_run, lambda: heldout_eval_digests(
+            heldout_data, ignore_policy=str(heldout_cfg.ignore_policy)
+        ))
 
     df_test = heldout_data["df_test"]
     test_subject_ids = heldout_data["test_subject_ids"]
@@ -716,10 +722,18 @@ def load_disrnn_heldout_subject_data(config_source: Any) -> dict[str, Any]:
     if len(df_test) == 0:
         raise ValueError("Held-out test selection resulted in an empty dataset.")
 
+    from data_loaders.mice import apply_choice_coding  # noqa: PLC0415
+
+    df_test, features = apply_choice_coding(
+        df_test,
+        features=heldout_cfg.features,
+        choice_coding=heldout_cfg.choice_coding,
+        ignore_policy=heldout_cfg.ignore_policy,
+    )
     dataset_test = dl.create_disrnn_dataset(
         df_test,
         ignore_policy=heldout_cfg.ignore_policy,
-        features=heldout_cfg.features,
+        features=features,
         batch_size=heldout_cfg.batch_size,
         batch_mode=heldout_cfg.batch_mode,
     )

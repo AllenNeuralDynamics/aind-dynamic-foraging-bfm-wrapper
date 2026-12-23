@@ -7,7 +7,9 @@ log-odds on the following trials, holding every other input as observed.
 
 Input layout (``data_loaders.disrnn_dataset``): ``xs[τ, s]`` = [subject index,
 (session index if session conditioning), previous choice, previous reward], i.e. row τ
-carries trial τ−1's outcome, and row τ's output predicts trial τ. Session column ``s``
+carries trial τ−1's outcome, and row τ's output predicts trial τ. With one-hot choice coding
+(``data.choice_coding=onehot``) "previous choice" is three 0/1 columns (left, right, ignore);
+callers still pass choices as 0/1/2 and this module writes the flags. Session column ``s``
 follows the split's session order and τ = ``trial_idx − 1`` of ``gru_trial_states``.
 
 A 3-action run (``ignore_policy=include``) steps through ignored trials: they are timesteps
@@ -36,9 +38,10 @@ class GruSplit:
     xs: np.ndarray            # [T, S, F]
     session_ids: list[str]    # S, column order of xs
     n_trials: np.ndarray      # S, valid timesteps per session
-    choice_col: int           # feature index of "previous choice"
+    choice_col: int           # feature index of "previous choice" (of its first flag if one-hot)
     reward_col: int           # feature index of "previous reward"
     n_actions: int = 2        # 3 when ignored trials are timesteps (ignore_policy=include)
+    choice_coding: str = "scalar"   # data.choice_coding: "scalar" (one column) | "onehot" (3)
 
 
 def load_gru_split(model_dir: str | Path, *, split: str = "eval",
@@ -48,6 +51,12 @@ def load_gru_split(model_dir: str | Path, *, split: str = "eval",
     _, bundle = lc._load_training_bundle_for_run(run)
     payload = lc._build_training_split_payloads(bundle)[split]
     metadata = dict(getattr(bundle, "metadata", {}) or {})
+    choice_coding = metadata.get("choice_coding") or "scalar"
+    if choice_coding not in _CHOICE_WIDTH:
+        raise NotImplementedError(
+            f"gru_counterfactual supports data.choice_coding in {tuple(_CHOICE_WIDTH)}; "
+            f"this run uses {choice_coding!r}."
+        )
     make_network, params, ignore_policy = lc._build_gru_network(run, metadata=metadata)
     raw = lc._normalize_raw_dataframe(payload["raw_df"])
     if ignore_policy == "exclude":
@@ -59,7 +68,23 @@ def load_gru_split(model_dir: str | Path, *, split: str = "eval",
         raise AssertionError(f"xs has {xs.shape[1]} sessions, split has {len(session_ids)}")
     offset = _feature_offset(run)
     n_actions = 2 if ignore_policy == "exclude" else 3
-    return GruSplit(run, make_network, params, xs, session_ids, n_trials, offset, offset + 1, n_actions)
+    return GruSplit(run, make_network, params, xs, session_ids, n_trials, offset,
+                    offset + _CHOICE_WIDTH[choice_coding], n_actions, choice_coding)
+
+
+# Input columns the previous choice takes per data.choice_coding (data_loaders.mice).
+_CHOICE_WIDTH = {"scalar": 1, "onehot": 3}
+
+
+def _write_choice(split: GruSplit, edited: np.ndarray, rows_t: np.ndarray, rows: np.ndarray,
+                  choice: np.ndarray) -> None:
+    """Write choices (0 = left, 1 = right, 2 = ignore) into ``edited[rows_t, rows]`` in the
+    run's coding: the value itself (scalar) or its flags (one-hot)."""
+    if split.choice_coding == "onehot":
+        flags = (choice[:, None] == np.arange(3)[None, :]).astype(edited.dtype)
+        edited[rows_t, rows, split.choice_col:split.choice_col + 3] = flags
+    else:
+        edited[rows_t, rows, split.choice_col] = choice
 
 
 def _feature_offset(run) -> int:
@@ -111,7 +136,7 @@ def input_edit_effects(split: GruSplit, session_cols: Sequence[int], trials: Seq
             raise ValueError("An edited trial has no following trial in its session.")
         edited = split.xs[:, cols].copy()
         rows = np.arange(len(cols))
-        edited[ts + 1, rows, split.choice_col] = choice[sl]
+        _write_choice(split, edited, ts + 1, rows, choice[sl])
         edited[ts + 1, rows, split.reward_col] = reward[sl]
         after = readouts(logits(split, edited, batch=batch))
         target = ts[:, None] + ks[None, :]

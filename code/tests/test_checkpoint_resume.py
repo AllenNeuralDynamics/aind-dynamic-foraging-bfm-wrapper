@@ -14,6 +14,7 @@ import optax
 from model_trainers.checkpoint_resume import (
     TRAIN_STATE_FILENAME,
     find_latest_resumable_state,
+    rebase_checkpoint_paths,
     save_train_state,
 )
 
@@ -66,6 +67,42 @@ class SaveTrainStateTest(unittest.TestCase):
         optimizer.update(grads, restored.opt_state, restored.params)
         # PRNG key round-trips so the resumed stream is deterministic.
         self.assertTrue(jnp.array_equal(restored.random_key, random_key))
+
+    def test_loop_state_round_trips_and_defaults_to_empty(self) -> None:
+        params, opt_state, key = _make_state(seed=2)
+        loop_state = {"checkpoint_records": [{"step": 10, "eval_likelihood": 0.6}],
+                      "early_stopping": {"best": 0.6, "stale": 1}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "checkpoints"
+            save_train_state(root / "step_10", steps_completed=10, params=params,
+                             opt_state=opt_state, random_key=key, training_losses=[],
+                             validation_losses=[], loop_state=loop_state)
+            restored = find_latest_resumable_state(root)
+            # A sidecar written before loop_state existed resumes with an empty one.
+            with (root / "step_10" / TRAIN_STATE_FILENAME).open("rb") as handle:
+                payload = pickle.load(handle)
+            del payload["loop_state"]
+            with (root / "step_10" / TRAIN_STATE_FILENAME).open("wb") as handle:
+                pickle.dump(payload, handle)
+            old = find_latest_resumable_state(root)
+        self.assertEqual(restored.loop_state, loop_state)
+        self.assertEqual(old.loop_state, {})
+
+    def test_rebase_checkpoint_paths(self) -> None:
+        old, new = "/runs/a/checkpoints", "/runs/b/checkpoints"
+        records = [{"step": 2, "params_path": f"{old}/step_2/params.json",
+                    "output_df_path": f"{old}/step_2/output_df.csv",
+                    "plot_paths": {"x": f"{old}/step_2/x.png", "y": None},
+                    "split_examples": {"eval": {"plots": {"p": [f"{old}/step_2/eval/p.png"]}}},
+                    "other": "/runs/a/checkpoints-seeded/step_2/keep.png"}]
+        out = rebase_checkpoint_paths(records, new)
+        self.assertEqual(out[0]["params_path"], f"{new}/step_2/params.json")
+        self.assertEqual(out[0]["output_df_path"], f"{new}/step_2/output_df.csv")
+        self.assertEqual(out[0]["plot_paths"], {"x": f"{new}/step_2/x.png", "y": None})
+        self.assertEqual(out[0]["split_examples"]["eval"]["plots"]["p"], [f"{new}/step_2/eval/p.png"])
+        self.assertEqual(out[0]["other"], records[0]["other"])  # a sibling root is not under old
+        self.assertEqual(rebase_checkpoint_paths(records, old), records)  # same root: unchanged
+        self.assertEqual(rebase_checkpoint_paths([], new), [])
 
     def test_picks_highest_step(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

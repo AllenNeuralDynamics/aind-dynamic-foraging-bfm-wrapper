@@ -340,11 +340,23 @@ penalties. The data loader prepends `subject_index` as input feature 0.
 A learned, session-indexed perturbation (a "session-delta" MLP) is added on top of
 each subject embedding, gated by a curriculum schedule (0 during pretrain, linear
 ramp over warmup, 1 after). Controlled by `architecture.session_encoding_type`
-(`none|scalar|fourier`), `session_integration_type`, `session_fourier_k`,
+(`none|scalar|fourier|log_session_number`), `session_integration_type`, `session_fourier_k`,
 `session_delta_n_layers/hidden_size`, and `session_n_pretrain_steps/n_warmup_steps`
 (null → ~30%/~20% of total steps). Optional zero-mean regularization via
 `training.lambda_reg_session`. Core math: `models/session_conditioning.py`. When
 enabled, input feature 1 is `session_index`.
+
+The session clock (the input to the session-delta MLP):
+- `scalar` / `fourier`: the phase `session_index / K`, where K is the mouse's session count
+  in the loaded data (so K is future information).
+- `log_session_number` (GRU only; #138): `log(1 + k) / log(101)`, one fixed scale for every
+  mouse. k is the mouse's session-day number in the database session table: the dense rank
+  of the session's date among **all** of the mouse's session dates (every task and stage),
+  1-based, so two sessions on one day share k. The `mice_snapshot` loader derives k from the
+  pinned snapshot and stores it per session in `session_context` (`ordered_session_numbers`)
+  and as `metadata.session_number_by_subject_index`; held-out fine-tuning appends the held-out
+  mice's rows. Other loaders (file, synthetic) carry no k, so this encoding raises there, and
+  the disRNN trainer refuses it.
 
 ### disRNN specifics
 - **Penalties** (`model.penalties`): KL information-bottleneck weights on the
@@ -457,6 +469,28 @@ An input-driven HMM with GLM emissions over {left, right, ignore}. The model is
   - Logged: `glmhmm/global/loaded_from`, `glmhmm/global/loaded_sha256` (of the file) and
     `glmhmm/global/loaded_data_check` (`train_data_sha256` or `num_train_trials`). Parameters
     load in float64 and are checked to equal the saved values.
+- **Starting from a smaller fit** (`model.init_fit`, default `null`). The path to an earlier
+  run's `fit.json` with K0 states, K a larger multiple of K0. The global fit then starts from
+  that fit instead of from the K = 1 weights: each K0 state is split into K / K0 equal copies
+  (weights shared; its initial probability and every transition probability into it divided
+  equally), which has exactly the K0 fit's data likelihood. Each of the `num_restarts` restarts
+  adds `init_noise` to those weights; one more start, the noiseless split, is fitted first.
+  - Entry 0 of `glmhmm/global/restart_log_joints` is the noiseless split. EM never lowers the
+    log joint, so the kept fit's is at least `glmhmm/global/init_fit_start_log_joint`, the
+    split's own K-state log joint before any update. This is a floor on the K-state objective,
+    not on the data likelihood: the weight prior counts each copy, so log joints are not
+    comparable across K.
+  - If the kept fit is the noiseless split, its copies stay identical in every refit too, so
+    each of the m = K / K0 copies sees 1/m of its state's posterior counts under the full
+    per-state prior. The refits then act as the K0 model with a tighter prior: weight SD σ / √m
+    and, with `transition_strength_subject` = c, c · m pseudo-transitions per row. The default
+    Dirichlet transition prior and the initial-state prior scale differently. Compare K at each
+    K's own best prior.
+  - The file is checked like a `global_fit_dir` file, on `emission`, `n_lags`, `design`,
+    `num_newton_steps`, `prior_sigma_global`, `transition_alpha_global`, `stickiness` and its
+    training sessions. Logged: `glmhmm/global/init_fit`, `glmhmm/global/init_fit_sha256`,
+    `glmhmm/global/init_fit_num_states` and `glmhmm/global/init_fit_data_check`. Not with
+    `global_fit_dir` (AllenNeuralDynamics/aind-dynamic-foraging-bfm-wrapper#133).
 - **Compiled-code releases.** XLA's CPU JIT maps memory for every compiled executable (about
   25 maps each) and never unmaps it, and a fit compiles one per bucket shape. The kernel caps a
   process at `vm.max_map_count` (65,530 on the HPC), so study 14's hurdle K ≥ 5 runs were killed
@@ -500,6 +534,18 @@ split (applied **per subject** in multisubject mode via
 `utils.multisubject.compute_train_eval_session_ids`, then merged with
 `subject_index` prepended). `ignore_policy` controls no-response trials
 (`exclude` → 2 classes, `include` → 3).
+
+### Choice coding (`data.choice_coding`)
+
+How the previous choice enters the input. `scalar` (default) is one channel:
+0 = left, 1 = right, 2 = ignore. Because the GRU's input map is linear, a 3-way
+model then receives ignore as "right, one more step". `onehot` replaces that channel
+with three 0/1 channels (left, right, ignore), followed by reward and any timing
+inputs; the first trial and padding stay −1 on every channel. `onehot` needs
+`ignore_policy: include` and is refused otherwise. The held-out loaders rebuild the
+same coding from the run's config, and so do `gru_counterfactual` (callers still pass
+choices as 0/1/2) and the generative rollout. `gru_step.run_ablated` has no run config:
+pass `choice_coding=` for per-input means (#135).
 
 ### Optional timing inputs — reaction time & lick counts (`data.timing_features`)
 
@@ -606,6 +652,29 @@ A run writes to `/results/`:
   `heldout/eval_likelihood`, `heldout/train_loss`, `heldout/eval_loss`,
   `heldout/step`, and `heldout/final/*` — logged into the **same** run, on a step
   axis offset past the training steps.
+- Split digests (`utils/split_digest.py`, wrapper #131): `split/<role>/sessions_sha256`,
+  `split/<role>/trials_sha256`, `split/<role>/n_subjects`, `n_sessions`, `n_trials`, for the
+  roles `train`, `eval` (training cohort) and `heldout_context`, `heldout_eval` (held-out
+  subjects' adapt and scored sessions). Two runs share a digest only if they used the same data,
+  whatever model family or platform they came from.
+  - `sessions_sha256`: the sorted (subject id, original session id) pairs with at least one
+    used trial. The original id is `source_ses_idx` when the multisubject builder rewrote
+    `ses_idx`, so both loader paths agree. Membership only: an `include` and an `exclude` run on
+    the same sessions match.
+  - `trials_sha256`: the same plus `ignore_policy` and each session's sorted trial ids (only the
+    adapt prefix / test suffix for an external within-session split). Strict identity.
+  - The role name is not hashed, so the same data under two roles gives the same digest.
+  - Logged by the runner for the training bundle (also in `multisubject_metadata.json` under
+    `split_digests`) and for each held-out bundle it loads, by the GRU/disRNN held-out
+    evaluators when they load held-out data themselves, by the multisubject baseline RL trainer
+    from the split it resolved, and by the held-out fine-tune
+    (`heldout_*`; `heldout_context` is empty at `adapt_sessions_per_subject: 0`). `HBTrainer` and `HBStanTrainer` log what they actually use instead
+    (`logs_own_split_digests`): the population fit takes every session of `bundle.raw`, and
+    held-out subjects are split with the trainer's own `eval_every_n`.
+  - A digest needs a `subject_id` column. A missing `ignore_policy` is read as the trainer reads
+    it (`include` for GLM-HMM, else `exclude`).
+  - A digest that cannot be computed never stops the run; it logs `split/error`.
+  - `glmhmm/global/train_data_sha256` is unchanged (it guards a reused global fit).
 
 ---
 
@@ -726,6 +795,39 @@ environment.
 ## Changelog
 
 > Add a dated entry (newest first) whenever you add or change a feature.
+
+### 2026-12-22
+- **Extend-later restore works again (#144).** `run_hpc.py` calls
+  `maybe_restore_checkpoint_from_wandb` again before training. Commit 422bb4a (2026-07-05) had dropped
+  the call, so from then until this fix `restore_from_run_id` / `BFM_RESTORE_FROM_RUN_ID` was silently
+  ignored and an "extended" run trained from step 0. `tests/test_run_hpc_restore.py` fails if the call
+  goes missing again. The restore now also refuses a run that would never read the seed
+  (`auto_resume=false` or `checkpoint_every_n_steps<=0`), and uses the trainers' own
+  `find_latest_resumable_state` both to skip (only a loadable local checkpoint counts) and to check
+  the download. It refuses a run whose `model.output_dir` is not the seeded directory, and a seed whose
+  saved early-stop decision would end a run that still has early stopping on (set
+  `early_stopping.enabled=false` to extend). A restore interrupted mid-download leaves
+  `outputs/.restore_in_progress` until a new download passes validation; the next start with the same
+  restore id clears that seed and restores again, and a start without one refuses to train on it.
+  Only the source's `checkpoints/` are published into the run (downloaded via a staging directory), so
+  the source's final outputs never ride along into the extension's artifact.
+  `find_latest_resumable_state` now also skips a sidecar that decodes but lacks a required field.
+
+### 2026-12-14
+- **`session_encoding_type: log_session_number`** (#138): a GRU session clock from the mouse's
+  real session-day number k in the session table, feature `log(1 + k) / log(101)`; no per-mouse
+  K. See §5 "Session conditioning". `none`, `scalar` and `fourier` are unchanged.
+
+### 2026-12-12
+- **`data.choice_coding`** (#135): `scalar` (default) or `onehot` previous-choice input for 3-way
+  models; the held-out loaders rebuild the same coding. See §6 "Choice coding".
+- **`GLMHMMTrainer`: `init_fit`.** The global fit can start from an earlier fit with K0 states,
+  each split into K / K0 equal copies, plus a noiseless start whose K-state log joint the kept
+  fit never falls below (#133). See §5 "glmhmm specifics".
+
+### 2026-11-16
+- **Split digests (#131).** Every run logs `split/<role>/{sessions,trials}_sha256` so reports
+  can check that two models used the same data. See §7.
 
 ### 2026-11-01
 - **`GLMHMMTrainer`: `transition_strength_subject`.** The per-subject refits' transition prior

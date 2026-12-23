@@ -39,7 +39,78 @@ BASE_DISRNN_FEATURES: Mapping[str, str] = {
     "rewarded": "prev reward",
 }
 
+# ``data.choice_coding``: how the previous choice enters the input. "scalar" is the
+# single ``animal_response`` channel (0 = left, 1 = right, 2 = ignore); "onehot"
+# replaces it with one 0/1 channel per choice, in this order.
+CHOICE_CODINGS = ("scalar", "onehot")
+ONEHOT_CHOICE_FEATURES: Mapping[str, str] = {
+    "choice_left": "prev left",
+    "choice_right": "prev right",
+    "choice_ignore": "prev ignore",
+}
+
 logger = logging.getLogger(__name__)
+
+# The session-day number k that ``utils.load_mice_database`` derives from the session table
+# (its ``SESSION_NUMBER_COL``; that module is imported lazily here). When the raw trials carry
+# it, the multisubject bundle stores k per session in the session context and metadata.
+SESSION_NUMBER_COL = "session_day_number"
+
+
+def resolve_choice_coding(value: object) -> str:
+    """Validate a ``data.choice_coding`` value; ``None`` means "scalar"."""
+    coding = "scalar" if value is None else str(value)
+    if coding not in CHOICE_CODINGS:
+        raise ValueError(f"data.choice_coding must be one of {CHOICE_CODINGS}, got {value!r}")
+    return coding
+
+
+def apply_choice_coding(
+    df: pd.DataFrame,
+    *,
+    features: Mapping[str, str] | None,
+    choice_coding: object,
+    ignore_policy: str,
+) -> tuple[pd.DataFrame, Mapping[str, str] | None]:
+    """Return ``df`` and the ``features`` map for the configured choice coding.
+
+    "scalar" returns both unchanged. "onehot" derives one 0/1 column per choice
+    from ``animal_response`` and puts them where the ``animal_response`` input was,
+    so the inputs read left, right, ignore, reward, then any timing features. The
+    first trial and padding stay -1 on every channel, as for the scalar input.
+    """
+    if resolve_choice_coding(choice_coding) == "scalar":
+        return df, features
+    if ignore_policy != "include":
+        raise ValueError(
+            "data.choice_coding='onehot' needs data.ignore_policy='include': a 2-way "
+            "model has no ignored trials, and one-hot left/right is the scalar input "
+            f"re-parameterised. Got ignore_policy={ignore_policy!r}."
+        )
+    base = dict(features) if features else dict(BASE_DISRNN_FEATURES)
+    # A map this function already widened (a loader's saved ``features``, reused on a
+    # second load or by a held-out rebuild) only needs its columns derived again.
+    already_coded = "animal_response" not in base and all(
+        column in base for column in ONEHOT_CHOICE_FEATURES
+    )
+    if "animal_response" not in base and not already_coded:
+        raise ValueError(
+            "data.choice_coding='onehot' replaces the 'animal_response' input, but the "
+            f"features map has none: {base}"
+        )
+    df = df.copy()
+    for value, column in enumerate(ONEHOT_CHOICE_FEATURES):
+        df[column] = (df["animal_response"] == value).astype(int)
+    if already_coded:
+        return df, base
+    widened: dict[str, str] = {}
+    for key, label in base.items():
+        if key == "animal_response":
+            widened.update(ONEHOT_CHOICE_FEATURES)
+        else:
+            widened[key] = label
+    logger.info("One-hot choice coding: input features %s", list(widened.values()))
+    return df, widened
 
 
 def _align_raw_df_with_valid_sessions(
@@ -368,8 +439,14 @@ def _build_multisubject_bundle(
     skip_subjects_with_insufficient_sessions: bool = False,
     session_split_by_subject: Mapping[str, Mapping[str, object]] | None = None,
     trial_split_by_subject: Mapping[str, Mapping[str, object]] | None = None,
+    allow_unassigned_sessions: bool = False,
 ) -> DatasetBundle:
-    """Build a merged multisubject dataset bundle from a trial dataframe."""
+    """Build a merged multisubject dataset bundle from a trial dataframe.
+
+    With ``allow_unassigned_sessions``, an explicit session split may leave sessions out of
+    both lists: they stay in the full dataset (so every session keeps its session index)
+    but are neither adaptation nor test sessions.
+    """
     if session_split_by_subject is not None and trial_split_by_subject is not None:
         raise ValueError("Specify either a session split or a trial split, not both.")
     if "subject_id" not in df.columns:
@@ -427,6 +504,17 @@ def _build_multisubject_bundle(
             str(session_id): int(index)
             for index, session_id in enumerate(session_ids, start=1)
         }
+        session_numbers = None
+        if SESSION_NUMBER_COL in subject_df.columns:
+            # One k per session, ordered like session_ids; it goes to the session context
+            # and metadata only, so the raw table keeps its usual columns.
+            session_number_by_session_id = subject_df.groupby("ses_idx", sort=False)[
+                SESSION_NUMBER_COL
+            ].first()
+            session_numbers = [
+                int(session_number_by_session_id[session_id]) for session_id in session_ids
+            ]
+            subject_df = subject_df.drop(columns=SESSION_NUMBER_COL)
         trial_split_spec = None
         if session_split_by_subject is None and trial_split_by_subject is None:
             try:
@@ -498,7 +586,8 @@ def _build_multisubject_bundle(
                     "explicit split manifest."
                 )
             available_ids = set(source_to_session_id)
-            if set(requested_ids) != available_ids:
+            unassigned_ok = allow_unassigned_sessions and set(requested_ids) <= available_ids
+            if set(requested_ids) != available_ids and not unassigned_ok:
                 missing = sorted(available_ids - set(requested_ids))
                 unknown = sorted(set(requested_ids) - available_ids)
                 raise ValueError(
@@ -569,6 +658,7 @@ def _build_multisubject_bundle(
                 "train_session_ids": train_session_ids,
                 "eval_session_ids": eval_session_ids,
                 "session_index_by_session_id": session_index_by_session_id,
+                "session_numbers": session_numbers,
                 "trial_split_spec": trial_split_spec,
             }
         )
@@ -590,6 +680,7 @@ def _build_multisubject_bundle(
     train_session_ids: list = []
     eval_session_ids: list = []
     session_max_index_by_subject_index: list[int] = []
+    session_number_by_subject_index: list[list[int]] = []
     session_context_rows: list[dict[str, object]] = []
 
     for item in prepared_subjects:
@@ -602,16 +693,18 @@ def _build_multisubject_bundle(
             for session_id, session_index in dict(item["session_index_by_session_id"]).items()
         }
         session_max_index_by_subject_index.append(int(len(session_index_by_session_id)))
-        session_context_rows.append(
-            {
-                "subject_id": normalize_subject_id(subject_id),
-                "subject_index": int(subject_index),
-                "ordered_session_ids": [str(session_id) for session_id in item["full_session_ids"]],
-                "ordered_source_session_ids": [
-                    str(session_id) for session_id in item["source_session_ids"]
-                ],
-            }
-        )
+        session_context_row = {
+            "subject_id": normalize_subject_id(subject_id),
+            "subject_index": int(subject_index),
+            "ordered_session_ids": [str(session_id) for session_id in item["full_session_ids"]],
+            "ordered_source_session_ids": [
+                str(session_id) for session_id in item["source_session_ids"]
+            ],
+        }
+        if item["session_numbers"] is not None:
+            session_context_row["ordered_session_numbers"] = list(item["session_numbers"])
+            session_number_by_subject_index.append(list(item["session_numbers"]))
+        session_context_rows.append(session_context_row)
 
         dataset = _create_disrnn_dataset(
             subject_df,
@@ -738,6 +831,8 @@ def _build_multisubject_bundle(
     raw_df["ses_idx"] = raw_df["ses_idx"].astype(str)
 
     metadata_dict = dict(metadata)
+    if len(session_number_by_subject_index) == len(prepared_subjects):
+        metadata_dict["session_number_by_subject_index"] = session_number_by_subject_index
     subject_curricula = {}
     if "curriculum_name" in raw_df.columns:
         for subject_id, subject_rows in raw_df.groupby("subject_id", sort=False):
@@ -853,6 +948,12 @@ class MiceDatasetLoader(DatasetLoader):
 
         logger.info("Loading NWBs")
         nwbs, df = ms_load.make_multisession_trials_df(results["s3_nwb_location"])
+        df, self.features = apply_choice_coding(
+            df,
+            features=self.features,
+            choice_coding=self.extras.get("choice_coding"),
+            ignore_policy=self.ignore_policy,
+        )
 
         if self.multisubject:
             metadata = {
@@ -984,6 +1085,12 @@ class MiceDatasetLoaderFromFile(DatasetLoader):
         
         if len(df) == 0:
             raise Exception("No data found after filtering")
+        df, self.features = apply_choice_coding(
+            df,
+            features=self.features,
+            choice_coding=self.extras.get("choice_coding"),
+            ignore_policy=self.ignore_policy,
+        )
 
         if self.multisubject:
             metadata = {
@@ -1224,6 +1331,12 @@ class MiceSnapshotDatasetLoader(DatasetLoader):
         if self.seed is not None:
             np.random.seed(self.seed)
 
+        cols_to_retain = self.cols_to_retain
+        if self.multisubject:
+            # The session-day number k, which the multisubject bundle keeps per session.
+            cols_to_retain = _normalize_snapshot_cols_to_retain(cols_to_retain)
+            if SESSION_NUMBER_COL not in cols_to_retain:
+                cols_to_retain.append(SESSION_NUMBER_COL)
         df, subject_ids = _load_snapshot_selection(
             split=self.split,
             subject_ids=self.subject_ids,
@@ -1233,7 +1346,7 @@ class MiceSnapshotDatasetLoader(DatasetLoader):
             heldout_every_n=self.heldout_every_n,
             subject_sample_seed=self.subject_sample_seed,
             mature_only=self.mature_only,
-            cols_to_retain=self.cols_to_retain,
+            cols_to_retain=cols_to_retain,
             snapshot=self.snapshot,
         )
 
@@ -1247,6 +1360,12 @@ class MiceSnapshotDatasetLoader(DatasetLoader):
             # Ties the shuffled-arm permutation to the run seed, so seed
             # replicates of that arm see DIFFERENT permutations.
             run_seed=self.seed,
+        )
+        df, self.features = apply_choice_coding(
+            df,
+            features=self.features,
+            choice_coding=self.extras.get("choice_coding"),
+            ignore_policy=self.ignore_policy,
         )
 
         if self.multisubject:

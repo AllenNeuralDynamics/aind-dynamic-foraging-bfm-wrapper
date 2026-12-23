@@ -32,6 +32,7 @@ from disentangled_rnns.library import rnn_utils
 from evaluation.target_transfer import (
     build_binary_trial_predictions,
     summarize_binary_trial_predictions,
+    target_test_mask,
 )
 from model_trainers.disrnn_trainer import DisrnnTrainer
 from model_trainers.gru_trainer import GruTrainer, _threeway_likelihood_decomposition
@@ -47,8 +48,10 @@ from utils.multisubject import (
     extract_subject_embeddings_from_params,
     load_session_context_map,
     load_subject_index_map,
+    session_number_by_subject_index_from_session_context,
 )
 from utils.session_regularized_training import train_network_with_session_regularization
+from utils.split_digest import bundle_split_digests, record_split_digests
 
 logger = logging.getLogger(__name__)
 
@@ -400,6 +403,13 @@ def _resolve_runtime_config(
         "skip_subjects_with_insufficient_sessions": bool(
             fine_tune_cfg.get("skip_subjects_with_insufficient_sessions", True)
         ),
+        # Opt-in per-trial export (GRU): p(left), p(right), p(ignore) for every
+        # held-out trial, fine-tuned and scored sessions alike. Off by default.
+        "export_trial_predictions": bool(fine_tune_cfg.get("export_trial_predictions", False)),
+        # Session-conditioning gate used in BOTH the fine-tune and the scoring forward pass
+        # (GRU). 1.0 is the long-standing default (studies 01/02); heldout_rescore can set
+        # the selected checkpoint's own lambda instead.
+        "session_curriculum_lambda": float(fine_tune_cfg.get("session_curriculum_lambda", 1.0)),
     }
     if (
         resolved["heldout_finetuning"]["adapt_sessions_per_subject"] is not None
@@ -483,8 +493,16 @@ def _load_heldout_snapshot_selection(
     *,
     heldout_selector: Mapping[str, Any],
 ) -> tuple[pd.DataFrame, list[Any]]:
-    from utils.load_mice_database import load_mice_from_database
+    from utils.load_mice_database import (
+        DEFAULT_COLS,
+        SESSION_NUMBER_COL,
+        load_mice_from_database,
+    )
 
+    # The session number k rides along so a log_session_number model gets its clock.
+    cols_to_retain = list(heldout_selector.get("cols_to_retain") or DEFAULT_COLS)
+    if SESSION_NUMBER_COL not in cols_to_retain:
+        cols_to_retain.append(SESSION_NUMBER_COL)
     df, subject_ids = load_mice_from_database(
         split="heldout",
         subject_ids=heldout_selector.get("test_subject_ids"),
@@ -492,7 +510,7 @@ def _load_heldout_snapshot_selection(
         min_sessions=int(heldout_selector.get("min_sessions", 10)),
         heldout_every_n=int(heldout_selector.get("heldout_every_n", 5)),
         mature_only=bool(heldout_selector.get("mature_only", True)),
-        cols_to_retain=heldout_selector.get("cols_to_retain"),
+        cols_to_retain=cols_to_retain,
         snapshot=heldout_selector.get("snapshot"),
     )
     if len(df) == 0:
@@ -562,13 +580,40 @@ def _attach_heldout_timing_features(
     return df, feature_map
 
 
+def _apply_heldout_choice_coding(
+    df: pd.DataFrame,
+    *,
+    source_data_cfg: Mapping[str, Any],
+) -> tuple[pd.DataFrame, Mapping[str, Any]]:
+    """Code the held-out previous choice as the source run did (``data.choice_coding``).
+
+    Same reason as the timing inputs above: the held-out bundle is built here, not by
+    the training loader, so a one-hot run would otherwise get a narrower input than its
+    trained weights. Call after the timing inputs, so the feature order matches training.
+    """
+    from data_loaders.mice import apply_choice_coding
+
+    df, feature_map = apply_choice_coding(
+        df,
+        features=source_data_cfg.get("features"),
+        choice_coding=source_data_cfg.get("choice_coding"),
+        ignore_policy=str(source_data_cfg.get("ignore_policy", "exclude")),
+    )
+    if feature_map is not source_data_cfg.get("features"):
+        source_data_cfg = {**source_data_cfg, "features": feature_map}
+    return df, source_data_cfg
+
+
 def _build_local_heldout_bundle(
     *,
     heldout_df: pd.DataFrame,
     heldout_subject_ids: Sequence[Any],
     source_data_cfg: Mapping[str, Any],
     fine_tune_cfg: Mapping[str, Any],
+    session_split_by_subject: Mapping[str, Mapping[str, Any]] | None = None,
+    allow_unassigned_sessions: bool = False,
 ) -> DatasetBundle:
+    """Pack the held-out trials; an explicit per-subject session split replaces eval_every_n."""
     skip_subjects_with_insufficient_sessions = bool(
         fine_tune_cfg.get("skip_subjects_with_insufficient_sessions", True)
     )
@@ -603,6 +648,8 @@ def _build_local_heldout_bundle(
         batch_mode=str(fine_tune_cfg.get("batch_mode", "single")),
         metadata=metadata,
         skip_subjects_with_insufficient_sessions=skip_subjects_with_insufficient_sessions,
+        session_split_by_subject=session_split_by_subject,
+        allow_unassigned_sessions=allow_unassigned_sessions,
     )
 
 
@@ -642,9 +689,17 @@ def _build_extended_session_metadata(
     total_subject_count: int,
     local_bundle: DatasetBundle,
     local_to_global_subject_index: Mapping[int, int],
-) -> tuple[dict[str, Any] | None, list[int]]:
+) -> tuple[dict[str, Any] | None, list[int], list[list[int]] | None]:
+    """Extend the source run's session context with the held-out rows.
+
+    Returns the context, the session max per subject index and, when every row carries
+    ``ordered_session_numbers``, the session-number table (else None). The held-out rows carry
+    their session numbers only when every source row does, so a source map saved before the
+    session numbers existed is extended exactly as before.
+    """
     source_session_context = None
     session_max_index_by_subject_index = [0] * int(total_subject_count)
+    carry_session_numbers = False
     if source_run.session_context_map_path:
         source_session_context = load_session_context_map(source_run.session_context_map_path)
         for row in source_session_context.get("per_subject", []):
@@ -652,6 +707,10 @@ def _build_extended_session_metadata(
             session_max_index_by_subject_index[subject_index] = int(
                 len(row.get("ordered_session_ids") or [])
             )
+        carry_session_numbers = all(
+            "ordered_session_numbers" in row
+            for row in source_session_context.get("per_subject", [])
+        )
 
     local_session_context = _normalize_mapping(local_bundle.metadata.get("session_context"))
     appended_rows: list[dict[str, Any]] = []
@@ -659,21 +718,24 @@ def _build_extended_session_metadata(
         local_subject_index = int(row["subject_index"])
         global_subject_index = int(local_to_global_subject_index[local_subject_index])
         ordered_session_ids = [str(value) for value in row.get("ordered_session_ids") or []]
-        appended_rows.append(
-            {
-                "subject_id": row.get("subject_id"),
-                "subject_index": global_subject_index,
-                "ordered_session_ids": ordered_session_ids,
-                "ordered_source_session_ids": [
-                    str(value)
-                    for value in (
-                        row.get("ordered_source_session_ids")
-                        or row.get("ordered_session_ids")
-                        or []
-                    )
-                ],
-            }
-        )
+        appended_row = {
+            "subject_id": row.get("subject_id"),
+            "subject_index": global_subject_index,
+            "ordered_session_ids": ordered_session_ids,
+            "ordered_source_session_ids": [
+                str(value)
+                for value in (
+                    row.get("ordered_source_session_ids")
+                    or row.get("ordered_session_ids")
+                    or []
+                )
+            ],
+        }
+        if carry_session_numbers and row.get("ordered_session_numbers") is not None:
+            appended_row["ordered_session_numbers"] = [
+                int(value) for value in row["ordered_session_numbers"]
+            ]
+        appended_rows.append(appended_row)
         session_max_index_by_subject_index[global_subject_index] = int(len(ordered_session_ids))
 
     if source_session_context is None:
@@ -683,11 +745,19 @@ def _build_extended_session_metadata(
                 "per_subject": [],
             }
         else:
-            return None, session_max_index_by_subject_index
-    return extend_session_context(
+            return None, session_max_index_by_subject_index, None
+    extended_session_context = extend_session_context(
         source_session_context,
         appended_rows=appended_rows,
-    ), session_max_index_by_subject_index
+    )
+    return (
+        extended_session_context,
+        session_max_index_by_subject_index,
+        session_number_by_subject_index_from_session_context(
+            extended_session_context,
+            n_subjects=int(total_subject_count),
+        ),
+    )
 
 
 def _maybe_prepend_session_indices(
@@ -860,6 +930,9 @@ def _build_global_heldout_bundle(
         )
         if timing_feature_map is not None:
             source_data_cfg = {**source_data_cfg, "features": timing_feature_map}
+        heldout_df, source_data_cfg = _apply_heldout_choice_coding(
+            heldout_df, source_data_cfg=source_data_cfg
+        )
         local_bundle = _build_local_heldout_bundle(
             heldout_df=heldout_df,
             heldout_subject_ids=heldout_subject_ids,
@@ -928,7 +1001,11 @@ def _build_global_heldout_bundle(
     raw_df = local_bundle.raw.copy()
     raw_df["subject_index"] = raw_df["subject_id"].map(updated_subject_id_to_index)
 
-    session_context, session_max_index_by_subject_index = _build_extended_session_metadata(
+    (
+        session_context,
+        session_max_index_by_subject_index,
+        session_number_by_subject_index,
+    ) = _build_extended_session_metadata(
         source_run=source_run,
         total_subject_count=len(updated_index_to_subject_id),
         local_bundle=local_bundle,
@@ -945,6 +1022,8 @@ def _build_global_heldout_bundle(
             "index_to_subject_id": updated_index_to_subject_id,
             "num_subjects": int(len(updated_index_to_subject_id)),
             "session_max_index_by_subject_index": session_max_index_by_subject_index,
+            # Replaces the local (held-out-only) table; None when any row lacks k.
+            "session_number_by_subject_index": session_number_by_subject_index,
             "train_session_ids": list(local_bundle.metadata.get("train_session_ids") or []),
             "eval_session_ids": list(local_bundle.metadata.get("eval_session_ids") or []),
             "heldout_subject_ids": list(retained_heldout_subject_ids),
@@ -1081,6 +1160,57 @@ def _make_gru_runtime(
     return trainer, architecture, training_cfg, copy.deepcopy(source_run.model_config), source_model_cfg
 
 
+def _make_heldout_gru_network(
+    *,
+    architecture: Mapping[str, Any],
+    model_config: Mapping[str, Any],
+    metadata: Mapping[str, Any],
+    session_lambda: float,
+) -> Any:
+    """The held-out GRU network factory (train and eval alike) for the extended subject table."""
+    ignore_policy = str(metadata.get("ignore_policy", "exclude"))
+    output_size = int(
+        _normalize_mapping(model_config).get(
+            "output_size",
+            2 if ignore_policy == "exclude" else 3,
+        )
+    )
+    session_cfg = resolve_session_conditioning_from_architecture(
+        architecture=architecture,
+        metadata=metadata,
+        multisubject=True,
+        max_n_subjects=int(metadata["num_subjects"]),
+        subject_embedding_size=int(architecture["subject_embedding_size"]),
+        context="Held-out fine-tuning GRU",
+    )
+    gru_make_network = make_gru_network(
+        hidden_size=int(architecture["hidden_size"]),
+        output_size=output_size,
+        multisubject=True,
+        max_n_subjects=int(metadata["num_subjects"]),
+        subject_embedding_size=int(architecture["subject_embedding_size"]),
+        subject_embedding_init=str(architecture.get("subject_embedding_init", "zeros")),
+        session_encoding_type=str(session_cfg["session_encoding_type"]),
+        session_integration_type=str(session_cfg["session_integration_type"]),
+        session_fourier_k=int(session_cfg["session_fourier_k"]),
+        session_delta_n_layers=int(session_cfg["session_delta_n_layers"]),
+        session_delta_hidden_size=int(session_cfg["session_delta_hidden_size"]),
+        session_max_index_by_subject_index=list(
+            metadata.get("session_max_index_by_subject_index") or []
+        ),
+        session_number_by_subject_index=session_cfg["session_number_by_subject_index"],
+    )
+    if session_lambda == 1.0:
+        return gru_make_network
+
+    # The trainer passes its own runtime lambda (1.0 without a schedule), so
+    # bind the requested one for training and evaluation alike.
+    def _gru_at_session_lambda(*_runtime_lambda: Any) -> Any:
+        return gru_make_network(session_lambda)
+
+    return _gru_at_session_lambda
+
+
 def _make_disrnn_runtime(
     *,
     source_run: Any,
@@ -1108,6 +1238,7 @@ def _save_state_space_figures(
     params: Any,
     bundle: DatasetBundle,
     checkpoint_dir: Path,
+    session_curriculum_lambda: float = 1.0,
 ) -> dict[str, str | None]:
     plot_paths = {
         "subject_embedding_state_space": None,
@@ -1128,7 +1259,7 @@ def _save_state_space_figures(
         params=params,
         raw_df=bundle.raw,
         metadata=bundle.metadata,
-        session_curriculum_lambda=1.0,
+        session_curriculum_lambda=float(session_curriculum_lambda),
     )
     if subject_session_context_fig is not None:
         path = checkpoint_dir / "subject_session_context_state_space.png"
@@ -1454,6 +1585,8 @@ def _evaluate_checkpoint(
         params=params,
         bundle=bundle,
         checkpoint_dir=checkpoint_dir,
+        # Plot the session context at the lambda the fine-tune and scoring use.
+        session_curriculum_lambda=float(fine_tune_cfg.get("session_curriculum_lambda", 1.0)),
     )
     if wandb_run is not None:
         _log_checkpoint_plot_paths_to_wandb(
@@ -1552,6 +1685,116 @@ def _build_final_target_predictions(
         model=model_type,
     )
     return predictions, summarize_binary_trial_predictions(predictions)
+
+
+def _build_trial_probability_table(
+    *,
+    params: Any,
+    make_eval_network: Any,
+    bundle: DatasetBundle,
+) -> pd.DataFrame:
+    """Per-trial GRU choice probabilities for every held-out trial the model sees.
+
+    One row per modelled trial (under ``exclude`` the ignored trials are not in the
+    model's sequence, so they have no row and ``p_ignore`` is NaN). ``split`` is
+    ``eval`` for scored trials (``target_test_mask``) and ``train`` otherwise.
+    """
+    output_df, n_action_logits = _gru_output_dataframe(
+        params=params, make_eval_network=make_eval_network, bundle=bundle
+    )
+    return _trial_probability_table_from_output(output_df, n_action_logits, bundle=bundle)
+
+
+def _gru_output_dataframe(
+    *,
+    params: Any,
+    make_eval_network: Any,
+    bundle: DatasetBundle,
+) -> tuple[pd.DataFrame, int]:
+    """One GRU forward pass over the full held-out sequence, as ``add_gru_model_results`` rows
+    (``latent_*`` states, ``choice_logit_*``, ``choice_prob_*``) and the number of logits."""
+    ignore_policy = str(bundle.metadata.get("ignore_policy", "exclude"))
+    xs_full = bundle.extras["dataset"].get_all()["xs"]
+    yhat_full, network_states_full = rnn_utils.eval_network(make_eval_network, params, xs_full)
+    n_action_logits = _infer_n_action_logits(
+        bundle.extras["dataset"], np.asarray(yhat_full), ignore_policy=ignore_policy
+    )
+    output_df = add_gru_model_results(
+        bundle.raw.copy(),
+        np.asarray(network_states_full),
+        np.asarray(yhat_full)[:, :, :n_action_logits],
+        ignore_policy=ignore_policy,
+    )
+    return output_df, n_action_logits
+
+
+def _trial_probability_table_from_output(
+    output_df: pd.DataFrame,
+    n_action_logits: int,
+    *,
+    bundle: DatasetBundle,
+) -> pd.DataFrame:
+    """The ``_build_trial_probability_table`` rows for one ``_gru_output_dataframe`` result."""
+    # Scored (eval) membership uses the target-test rule: eval sessions, or the test suffix
+    # of a within-session prefix/suffix split. Train = sessions the fine-tune actually used
+    # (none at K=0, where the optimisation is skipped). Anything else is "none".
+    eval_mask = target_test_mask(output_df, bundle.metadata)
+    tuned_ids = (
+        set()
+        if int(bundle.metadata.get("adapt_sessions_per_subject", -1)) == 0
+        else {str(value) for value in bundle.metadata.get("train_session_ids") or []}
+    )
+    tuned_mask = output_df["ses_idx"].astype(str).isin(tuned_ids).to_numpy()
+    columns = ["subject_id", "ses_idx", "trial", "animal_response"]
+    if "source_ses_idx" in output_df.columns:
+        columns.insert(2, "source_ses_idx")
+    table = output_df[columns].reset_index(drop=True)
+    logits = output_df[[f"choice_logit_{i}" for i in range(n_action_logits)]].to_numpy(
+        dtype=np.float64
+    )
+    log_probabilities, ll_observed, ll_lr = _observed_log_likelihoods(
+        logits, output_df["animal_response"].to_numpy(dtype=int)
+    )
+    probabilities = np.exp(log_probabilities)
+    table["p_left"] = probabilities[:, 0]
+    table["p_right"] = probabilities[:, 1]
+    table["p_ignore"] = probabilities[:, 2] if n_action_logits >= 3 else np.nan
+    table["ll_observed"] = ll_observed
+    table["ll_lr"] = ll_lr
+    table["split"] = np.where(eval_mask, "eval", np.where(tuned_mask, "train", "none"))
+    return table
+
+
+def _observed_log_likelihoods(
+    logits: np.ndarray, responses: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Stable float64 log-softmax per trial.
+
+    Returns all classes' log-probabilities, the log-probability of the observed response
+    over the model's classes, and the left/right log-probability renormalised over
+    {left, right} (NaN on ignored trials) -- the engagement-conditional quantity of
+    ``_threeway_likelihood_decomposition``. Working in logs keeps a tiny probability from
+    underflowing to zero.
+    """
+    logits = np.asarray(logits, dtype=np.float64)
+    responses = np.asarray(responses, dtype=int)
+    rows = np.arange(len(responses))
+
+    def _log_softmax(values: np.ndarray) -> np.ndarray:
+        shifted = values - np.max(values, axis=1, keepdims=True)
+        return shifted - np.log(np.sum(np.exp(shifted), axis=1, keepdims=True))
+
+    log_probabilities = _log_softmax(logits)
+    ll_observed = log_probabilities[rows, responses]
+    engaged = responses != 2
+    log_lr = _log_softmax(logits[:, :2])
+    ll_lr = np.where(engaged, log_lr[rows, np.where(engaged, responses, 0)], np.nan)
+    return log_probabilities, ll_observed, ll_lr
+
+
+def _trial_table_normalized_likelihood(table: pd.DataFrame, *, split: str) -> float:
+    """exp(mean log p(observed response)) over one split of a trial probability table."""
+    return float(np.exp(np.mean(table.loc[table["split"] == split, "ll_observed"])))
 
 
 def _plot_checkpoint_metric_curve(
@@ -1764,6 +2007,8 @@ def run_heldout_subject_finetuning_from_config(
             architecture=architecture,
             target_bundle=target_bundle,
         )
+        # the adapt / scored sessions of the held-out cohort, after any adapt-session cap
+        record_split_digests(wandb_run, lambda: bundle_split_digests(bundle, heldout=True))
         if wandb_run is not None and not external_wandb_run:
             _update_wandb_run_name_for_heldout_subjects(
                 wandb_run=wandb_run,
@@ -1784,40 +2029,18 @@ def run_heldout_subject_finetuning_from_config(
 
         ignore_policy = str(bundle.metadata.get("ignore_policy", "exclude"))
         if resolved_source_run.model_type == "gru":
-            output_size = int(
-                _normalize_mapping(model_config).get(
-                    "output_size",
-                    2 if ignore_policy == "exclude" else 3,
-                )
-            )
-            session_cfg = resolve_session_conditioning_from_architecture(
+            make_train_network = make_eval_network = _make_heldout_gru_network(
                 architecture=architecture,
+                model_config=model_config,
                 metadata=bundle.metadata,
-                multisubject=True,
-                max_n_subjects=int(bundle.metadata["num_subjects"]),
-                subject_embedding_size=int(architecture["subject_embedding_size"]),
-                context="Held-out fine-tuning GRU",
-            )
-            gru_make_network = make_gru_network(
-                hidden_size=int(architecture["hidden_size"]),
-                output_size=output_size,
-                multisubject=True,
-                max_n_subjects=int(bundle.metadata["num_subjects"]),
-                subject_embedding_size=int(architecture["subject_embedding_size"]),
-                subject_embedding_init=str(architecture.get("subject_embedding_init", "zeros")),
-                session_encoding_type=str(session_cfg["session_encoding_type"]),
-                session_integration_type=str(session_cfg["session_integration_type"]),
-                session_fourier_k=int(session_cfg["session_fourier_k"]),
-                session_delta_n_layers=int(session_cfg["session_delta_n_layers"]),
-                session_delta_hidden_size=int(session_cfg["session_delta_hidden_size"]),
-                session_max_index_by_subject_index=list(
-                    bundle.metadata.get("session_max_index_by_subject_index") or []
+                session_lambda=float(
+                    resolved_config["heldout_finetuning"]["session_curriculum_lambda"]
                 ),
             )
-            make_train_network = gru_make_network
-            make_eval_network = gru_make_network
             runtime_model_config = model_config
         else:
+            if float(resolved_config["heldout_finetuning"]["session_curriculum_lambda"]) != 1.0:
+                raise ValueError("heldout_finetuning.session_curriculum_lambda != 1 is GRU-only.")
             disrnn_config, noiseless_config = trainer._build_network_configs(
                 dataset=bundle.extras["dataset"],
                 ignore_policy=ignore_policy,
@@ -1980,6 +2203,25 @@ def run_heldout_subject_finetuning_from_config(
             test_trial_predictions.to_csv(test_trial_predictions_path, index=False)
             _save_json(test_metrics_path, test_metrics)
 
+        trial_predictions_path = None
+        if bool(resolved_config["heldout_finetuning"]["export_trial_predictions"]):
+            if resolved_source_run.model_type != "gru":
+                raise ValueError("export_trial_predictions supports GRU source runs only.")
+            trial_table = _build_trial_probability_table(
+                params=params,
+                make_eval_network=make_eval_network,
+                bundle=bundle,
+            )
+            final_eval_likelihood = float(checkpoint_records[-1]["eval_likelihood"])
+            table_eval_likelihood = _trial_table_normalized_likelihood(trial_table, split="eval")
+            if not np.isclose(table_eval_likelihood, final_eval_likelihood, rtol=1e-4, atol=1e-6):
+                raise AssertionError(
+                    "Per-trial export does not reproduce the final checkpoint evaluation "
+                    f"likelihood: table={table_eval_likelihood}, checkpoint={final_eval_likelihood}."
+                )
+            trial_predictions_path = outputs_dir / "trial_predictions.csv.gz"
+            trial_table.to_csv(trial_predictions_path, index=False)
+
         # Per-held-out-subject / per-session eval likelihood decomposition (from the
         # final checkpoint). Tidy artifact + compact W&B table for downstream paired
         # statistics across data-scaling conditions. Add-only; never gates the run.
@@ -2055,6 +2297,9 @@ def run_heldout_subject_finetuning_from_config(
             "trainable_subject_indices": [int(index) for index in appended_subject_indices],
             "n_steps": int(total_steps),
             "lr": float(resolved_config["heldout_finetuning"]["lr"]),
+            "session_curriculum_lambda": float(
+                resolved_config["heldout_finetuning"]["session_curriculum_lambda"]
+            ),
             "checkpoint_every_n_steps": int(checkpoint_every_n_steps),
             "selection_policy": str(
                 resolved_config["heldout_finetuning"]["selection_policy"]
@@ -2074,6 +2319,9 @@ def run_heldout_subject_finetuning_from_config(
                 ),
                 "test_metrics": (
                     str(test_metrics_path) if test_metrics_path is not None else None
+                ),
+                "trial_predictions": (
+                    str(trial_predictions_path) if trial_predictions_path is not None else None
                 ),
                 "optimization_trace": str(outputs_dir / "optimization_trace.json"),
                 "model_config": str(model_config_path),
@@ -2136,6 +2384,9 @@ def run_heldout_subject_finetuning_from_config(
             ),
             "test_metrics_path": (
                 str(test_metrics_path) if test_metrics_path is not None else None
+            ),
+            "trial_predictions_path": (
+                str(trial_predictions_path) if trial_predictions_path is not None else None
             ),
             "params_path": str(outputs_dir / "params.json"),
             "subject_index_map_path": subject_artifacts["subject_index_map"],

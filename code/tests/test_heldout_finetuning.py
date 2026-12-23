@@ -248,7 +248,12 @@ class TestHeldoutSubjectFinetuning(unittest.TestCase):
                 json.dumps(bundle.metadata["session_context"], indent=2)
             )
 
-    def _create_gru_source_run(self, *, session_conditioning: bool) -> tuple[Path, DatasetBundle, Any]:
+    def _create_gru_source_run(
+        self,
+        *,
+        session_conditioning: bool,
+        session_encoding_type: str = "scalar",
+    ) -> tuple[Path, DatasetBundle, Any]:
         model_dir = self.tmpdir / ("gru_session" if session_conditioning else "gru_plain")
         outputs_dir = model_dir / "outputs"
         outputs_dir.mkdir(parents=True, exist_ok=True)
@@ -260,7 +265,7 @@ class TestHeldoutSubjectFinetuning(unittest.TestCase):
             "num_layers": 1,
             "subject_embedding_size": 3,
             "subject_embedding_init": "zeros",
-            "session_encoding_type": "scalar" if session_conditioning else "none",
+            "session_encoding_type": session_encoding_type if session_conditioning else "none",
             "session_integration_type": "direct",
             "session_fourier_k": 4,
             "session_delta_n_layers": 2,
@@ -305,6 +310,7 @@ class TestHeldoutSubjectFinetuning(unittest.TestCase):
             session_max_index_by_subject_index=list(
                 bundle.metadata.get("session_max_index_by_subject_index") or []
             ),
+            session_number_by_subject_index=session_cfg["session_number_by_subject_index"],
         )
         params, _, _ = train_network_with_session_regularization(
             lambda session_curriculum_lambda=1.0: gru_make_network(session_curriculum_lambda),
@@ -611,6 +617,94 @@ class TestHeldoutSubjectFinetuning(unittest.TestCase):
             (Path(result["outputs_dir"]) / "session_context_map.json").exists()
         )
 
+    def _session_number_by_session(self, df: pd.DataFrame) -> dict[str, int]:
+        """A test k per source session: ties in pairs, not the session's position."""
+        k_by_session: dict[str, int] = {}
+        for _, rows in df.groupby("subject_id", sort=False):
+            for position, session_id in enumerate(dict.fromkeys(rows["source_ses_idx"])):
+                k_by_session[str(session_id)] = 10 + 3 * (position // 2)
+        return k_by_session
+
+    def _attach_session_numbers(self) -> dict[str, int]:
+        k_by_session = self._session_number_by_session(self.full_snapshot_df)
+        for name in ("full_snapshot_df", "train_snapshot_df", "heldout_snapshot_df"):
+            df = getattr(self, name)
+            df[mice_loader.SESSION_NUMBER_COL] = df["source_ses_idx"].astype(str).map(k_by_session)
+        return k_by_session
+
+    def test_gru_runner_carries_session_numbers_for_log_session_number(self) -> None:
+        k_by_session = self._attach_session_numbers()
+        model_dir, _, source_params = self._create_gru_source_run(
+            session_conditioning=True,
+            session_encoding_type="log_session_number",
+        )
+        config = self._make_runner_config(model_dir=model_dir)
+
+        with mock.patch(
+            "post_training_analysis.heldout_finetuning._load_heldout_snapshot_selection",
+            return_value=(self.heldout_snapshot_df.copy(), list(self.heldout_subject_ids)),
+        ):
+            result = run_heldout_subject_finetuning_from_config(config)
+
+        # The extended session context carries k for the source mice and the held-out mouse.
+        session_context = json.loads(
+            (Path(result["outputs_dir"]) / "session_context_map.json").read_text()
+        )
+        rows = session_context["per_subject"]
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            self.assertEqual(
+                row["ordered_session_numbers"],
+                [k_by_session[str(s)] for s in row["ordered_source_session_ids"]],
+            )
+        heldout_row = next(
+            row for row in rows if str(row["subject_id"]) == str(self.heldout_subject_ids[0])
+        )
+        self.assertEqual(int(heldout_row["subject_index"]), 2)
+
+        final_params = rnn_utils.to_np(json.loads(Path(result["params_path"]).read_text()))
+        initial_embeddings = extract_subject_embeddings_from_params(
+            expand_local_multisubject_params(source_params, n_new_subjects=1, init="mean")
+        )
+        final_embeddings = extract_subject_embeddings_from_params(final_params)
+        self.assertTrue(np.allclose(final_embeddings[:2], initial_embeddings[:2]))
+        self.assertFalse(np.allclose(final_embeddings[2], initial_embeddings[2]))
+
+    def test_old_source_map_without_session_numbers_is_extended_as_before(self) -> None:
+        from post_training_analysis.heldout_finetuning import _build_extended_session_metadata
+
+        # Source run trained before the loader carried k: its saved map has no session numbers.
+        model_dir, source_bundle, _ = self._create_gru_source_run(session_conditioning=True)
+        self._attach_session_numbers()
+        local_bundle = mice_loader._build_multisubject_bundle(
+            df=self.heldout_snapshot_df.copy(),
+            resolved_subject_ids=self.heldout_subject_ids,
+            ignore_policy="exclude",
+            features=None,
+            eval_every_n=2,
+            batch_size=None,
+            batch_mode="single",
+            metadata={},
+        )
+        self.assertIn("ordered_session_numbers", local_bundle.metadata["session_context"]["per_subject"][0])
+
+        session_context, session_max, session_numbers = _build_extended_session_metadata(
+            source_run=SimpleNamespace(
+                session_context_map_path=str(model_dir / "outputs" / "session_context_map.json")
+            ),
+            total_subject_count=3,
+            local_bundle=local_bundle,
+            local_to_global_subject_index={0: 2},
+        )
+        self.assertIsNone(session_numbers)
+        self.assertEqual(len(session_max), 3)
+        for row in session_context["per_subject"]:
+            self.assertNotIn("ordered_session_numbers", row)
+        self.assertEqual(
+            session_context["per_subject"][:2],
+            source_bundle.metadata["session_context"]["per_subject"],
+        )
+
     def test_disrnn_runner_supports_session_conditioning(self) -> None:
         model_dir, _, source_params = self._create_disrnn_source_run(session_conditioning=True)
         config = self._make_runner_config(model_dir=model_dir)
@@ -782,6 +876,12 @@ class TestHeldoutSubjectFinetuning(unittest.TestCase):
         self.assertEqual(fake_run.name, "training-run")
         self.assertFalse(fake_run.finished)
         self.assertNotIn("output_dir", fake_run.summary)
+        # split digests of the held-out cohort's adapt / scored sessions (wrapper #131)
+        self.assertNotIn("split/error", fake_run.summary)
+        for role in ("heldout_context", "heldout_eval"):
+            self.assertRegex(fake_run.summary[f"split/{role}/sessions_sha256"], r"^[0-9a-f]{64}$")
+            self.assertEqual(fake_run.summary[f"split/{role}/n_subjects"],
+                             len(self.heldout_subject_ids))
 
     def test_injected_run_defaults_preserve_checkpoint_namespace(self):
         # Test B: defaults (no prefix/offset) reproduce the legacy `checkpoint/*`
